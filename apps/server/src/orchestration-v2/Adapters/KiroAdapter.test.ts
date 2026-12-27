@@ -303,6 +303,10 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
     ) => Effect.Effect<void, ProviderAdapterError>;
     /** Runs T3's compact action as turn `ordinal`. */
     readonly compact: (ordinal: number) => Effect.Effect<void, ProviderAdapterError>;
+    readonly steer: (
+      providerTurnId: ProviderTurnId,
+      text: string,
+    ) => Effect.Effect<void, ProviderAdapterError>;
     readonly interrupt: (
       providerTurnId: ProviderTurnId,
     ) => Effect.Effect<void, ProviderAdapterError>;
@@ -430,6 +434,16 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
       startTurn: startTurnOn(1, modelSelection.model, input.options),
       startTurnOn,
       compact,
+      steer: (providerTurnId, text) =>
+        session.steerTurn({
+          threadId,
+          runId: RunId.make(`run:${threadId}:steer`),
+          providerThread,
+          providerTurnId,
+          message: AdapterHarness.turnMessage(text, {
+            messageId: MessageId.make(`message:${threadId}:steer`),
+          }),
+        }),
       interrupt: (providerTurnId) => session.interruptTurn({ providerThread, providerTurnId }),
       respond: (requestId, decision) => session.respondToRuntimeRequest({ requestId, decision }),
     });
@@ -896,6 +910,74 @@ describe("KiroAdapter", () => {
         "low",
         "max",
       ]);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("rewrites leading $skill to /skill in steering messages", () =>
+    Effect.gen(function* () {
+      const catalog = yield* makeKiroCatalog();
+      const replayGate = makeProviderReplayGate(["finish-turn"]);
+      const command = (name: string, type: string, origin: string) => ({
+        name,
+        description: `${name} description`,
+        _meta: { kiro: { type, resource: { source: { origin } } } },
+      });
+      yield* runKiroScript({
+        scenario: "steering-skill-rewrite",
+        catalog,
+        replayGate,
+        frames: [
+          ...openSessionFrames({
+            initialize: KIRO_V3_INITIALIZE,
+            configOptions: [modeOption, autopilotOption("on")],
+          }),
+          update({
+            sessionUpdate: "available_commands_update",
+            availableCommands: [command("ppt", "skill", "user")],
+          }),
+          turnPrompt,
+          update({
+            sessionUpdate: "session_info_update",
+            _meta: { kiro: { kind: "turn_start" } },
+          }),
+          outbound("_session/steer", {
+            sessionId: SESSION_ID,
+            message: "/ppt use concise slides",
+          }),
+          answer("_session/steer", { queued: true, messageId: "steer-1" }),
+          update({
+            sessionUpdate: "session_info_update",
+            _meta: { kiro: { kind: "steering_injected", messageId: "steer-1" } },
+          }),
+          answer("session/prompt", { stopReason: "end_turn" }, "finish-turn"),
+          ...closeSession,
+        ],
+        drive: ({ events, startTurn, steer }) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              yield* SubscriptionRef.changes(catalog).pipe(
+                Stream.filter((live) => live.skills.length > 0),
+                Stream.runHead,
+              );
+              const turnStarted = yield* Deferred.make<ProviderTurnId>();
+              const collector = yield* events.pipe(
+                Stream.tap((event) =>
+                  event.type === "provider_turn.updated" && event.providerTurn.status === "running"
+                    ? Deferred.succeed(turnStarted, event.providerTurn.id)
+                    : Effect.void,
+                ),
+                Stream.takeUntil((event) => event.type === "turn.terminal"),
+                Stream.runCollect,
+                Effect.forkScoped,
+              );
+              yield* startTurn;
+              const providerTurnId = yield* Deferred.await(turnStarted);
+              yield* steer(providerTurnId, "$ppt use concise slides");
+              replayGate.release("finish-turn");
+              assert.equal(terminalStatus(yield* Fiber.join(collector)), "completed");
+            }),
+          ),
+      });
     }).pipe(Effect.provide(testLayer)),
   );
 

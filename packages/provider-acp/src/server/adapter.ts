@@ -13879,16 +13879,25 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   Effect.timeoutOption(startHold.bound),
                 );
               }
+              const userText =
+                flavor.rewriteUserText === undefined
+                  ? turnInput.message.text
+                  : yield* flavor
+                      .rewriteUserText(turnInput.message.text, context.input)
+                      .pipe(
+                        Effect.provideService(
+                          ChildProcessSpawner.ChildProcessSpawner,
+                          childProcessSpawner,
+                        ),
+                      );
               const text = yield* providerMessageTextWithAttachmentPaths({
-                text: turnInput.message.text,
+                text: userText,
                 attachments: turnInput.message.attachments,
                 resolveAttachmentPath: host.resolveAttachmentPath,
                 resolveExtractedTextPath: host.resolveExtractedTextPath,
               });
               const images = yield* imageAttachmentBlocks(turnInput.message.attachments);
-              const isNativeSlashCommand = SLASH_COMMAND_PATTERN.test(
-                turnInput.message.text.trimStart(),
-              );
+              const isNativeSlashCommand = SLASH_COMMAND_PATTERN.test(userText.trimStart());
               const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
                 context.nativeThreadId,
               );
