@@ -3,6 +3,7 @@ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/sna
 import type { ModelCapabilities, ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type {
+  ServerProvider,
   ServerProviderAuth,
   ServerProviderModel,
   ServerProviderSkill,
@@ -19,6 +20,7 @@ import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import type { KiroProjectAgent } from "./agents.ts";
 import { type KiroLiveCatalog, type KiroModelEffort, mergeKiroSkillLists } from "./catalog.ts";
 import { KIRO_AGENT_CONFIG_ID, KIRO_SUPPORTED_RUNTIME_MODES } from "./constants.ts";
 import {
@@ -80,6 +82,7 @@ const snapshot = (
   probe: ProviderProbeResult,
   listed?: ReadonlyArray<ServerProviderModel>,
   agents?: ProviderOptionDescriptor,
+  nativeSessions?: ServerProvider["nativeSessions"],
 ): ServerProviderDraft => ({
   ...buildServerProvider({
     // Gives the snapshot its version advisory; Kiro runs no enrichment pass.
@@ -92,7 +95,8 @@ const snapshot = (
     slashCommands: [COMPACT_SLASH_COMMAND],
     probe,
   }),
-  supportsTextGeneration: false,
+  supportsTextGeneration: true,
+  ...(nativeSessions === undefined ? {} : { nativeSessions }),
 });
 
 export const buildInitialKiroProviderSnapshot = Effect.fn(
@@ -221,10 +225,55 @@ function kiroModelCapabilities(modelId: string): ModelCapabilities {
   return createModelCapabilities({ optionDescriptors: [kiroEffortDescriptor(effort)] });
 }
 
+function mergeProjectAgentsIntoDescriptors(
+  descriptors: ReadonlyArray<ProviderOptionDescriptor>,
+  projectAgents: ReadonlyArray<KiroProjectAgent>,
+): ReadonlyArray<ProviderOptionDescriptor> {
+  if (projectAgents.length === 0) return descriptors;
+  const existing = descriptors.find((descriptor) => descriptor.id === KIRO_AGENT_CONFIG_ID);
+  if (existing?.type === "select") {
+    const existingIds = new Set(existing.options.map((option) => option.id));
+    const additions = projectAgents
+      .filter((agent) => !existingIds.has(agent.id))
+      .map((agent) => ({
+        id: agent.id,
+        label: agent.label,
+        ...(agent.description ? { description: agent.description } : {}),
+      }));
+    if (additions.length === 0) return descriptors;
+    return descriptors.map((descriptor) =>
+      descriptor === existing
+        ? { ...existing, options: [...existing.options, ...additions] }
+        : descriptor,
+    );
+  }
+  const choices = [
+    { id: "vibe", label: "Default", isDefault: true },
+    ...projectAgents
+      .filter((agent) => agent.id !== "vibe")
+      .map((agent) => ({
+        id: agent.id,
+        label: agent.label,
+        ...(agent.description ? { description: agent.description } : {}),
+      })),
+  ];
+  if (choices.length < 2) return descriptors;
+  return [
+    ...descriptors,
+    {
+      id: KIRO_AGENT_CONFIG_ID,
+      label: "Agent",
+      type: "select",
+      currentValue: "vibe",
+      options: choices,
+    },
+  ];
+}
+
 /**
  * Lays what running sessions advertised over a status check's snapshot: the
- * reasoning levels of each model, the commands, and the skills beside the ones
- * found on disk. The "default" entry gets no levels; see kiroModelsFromList.
+ * reasoning levels of each model, the commands, the skills beside the ones
+ * found on disk, and any workspace `.kiro/agents` entries.
  */
 export function withKiroCatalog<
   Snapshot extends Pick<ServerProviderDraft, "models" | "skills" | "slashCommands">,
@@ -232,22 +281,29 @@ export function withKiroCatalog<
   draft: Snapshot,
   live: KiroLiveCatalog,
   diskSkills: ReadonlyArray<ServerProviderSkill>,
+  projectAgents: ReadonlyArray<KiroProjectAgent> = [],
 ): Snapshot {
   return {
     ...draft,
     skills: mergeKiroSkillLists(diskSkills, live.skills),
     slashCommands: [COMPACT_SLASH_COMMAND, ...live.slashCommands],
     models: draft.models.map((model) => {
-      const effort = live.effort[model.slug];
-      if (effort === undefined || model.slug === KIRO_DEFAULT_MODEL_SLUG) return model;
-      const others = (model.capabilities?.optionDescriptors ?? []).filter(
-        (descriptor) => descriptor.id !== "reasoningEffort",
-      );
+      const baseDescriptors = model.capabilities?.optionDescriptors ?? [];
+      const effort = model.slug === KIRO_DEFAULT_MODEL_SLUG ? undefined : live.effort[model.slug];
+      const withEffort =
+        effort === undefined
+          ? baseDescriptors
+          : (() => {
+              const others = baseDescriptors.filter(
+                (descriptor) => descriptor.id !== "reasoningEffort",
+              );
+              return effort === null ? others : [kiroEffortDescriptor(effort), ...others];
+            })();
+      const descriptors = mergeProjectAgentsIntoDescriptors(withEffort, projectAgents);
+      if (descriptors === baseDescriptors) return model;
       return {
         ...model,
-        capabilities: createModelCapabilities({
-          optionDescriptors: effort === null ? others : [kiroEffortDescriptor(effort), ...others],
-        }),
+        capabilities: createModelCapabilities({ optionDescriptors: descriptors }),
       };
     }),
   };
@@ -384,11 +440,11 @@ function kiroAgentDescriptor(template: unknown): ProviderOptionDescriptor | unde
 }
 
 /**
- * Asks Kiro for its agents with `initialize` and `_kiro/config/template` and
- * nothing more: no `session/new`, so no MCP server starts and no session is
- * stored. The process runs in the server's working directory.
+ * Asks Kiro for its agents and native-session capabilities with `initialize`
+ * and `_kiro/config/template` and nothing more: no `session/new`, so no MCP
+ * server starts and no session is stored.
  */
-const probeKiroAgents = Effect.fn("KiroProvider.probeKiroAgents")(function* (
+const probeKiroCapabilities = Effect.fn("KiroProvider.probeKiroCapabilities")(function* (
   settings: KiroSettings,
   environment: NodeJS.ProcessEnv,
 ) {
@@ -399,8 +455,18 @@ const probeKiroAgents = Effect.fn("KiroProvider.probeKiroAgents")(function* (
     cwd: yield* HostProcess.WorkingDirectory,
     clientInfo: { name: "t3-code-provider-probe", version: "0.0.0" },
   });
-  yield* runtime.initialize();
-  return kiroAgentDescriptor(yield* runtime.request("_kiro/config/template", {}));
+  const initialized = yield* runtime.initialize();
+  const sessionCaps = initialized.agentCapabilities?.sessionCapabilities;
+  const nativeSessions: ServerProvider["nativeSessions"] = {
+    canList: sessionCaps?.list != null,
+    canLoad: initialized.agentCapabilities?.loadSession === true,
+    canResume: sessionCaps?.resume != null,
+    canDelete: sessionCaps?.delete != null,
+  };
+  const agents = kiroAgentDescriptor(
+    yield* runtime.request("_kiro/config/template", {}).pipe(Effect.orElseSucceed(() => undefined)),
+  );
+  return { agents, nativeSessions };
 }, Effect.scoped);
 
 export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(function* (
@@ -476,7 +542,7 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
   // Signed out, `--list-models` starts a browser login instead, and the agent
   // probe fails to start, so both run only once `whoami` has confirmed the
   // account. Without an agent list the composer shows no agent picker.
-  const [listed, agents] =
+  const [listed, capabilities] =
     auth.status === "authenticated"
       ? yield* Effect.all(
           [
@@ -493,7 +559,7 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
               ),
               Effect.orElseSucceed(() => undefined),
             ),
-            probeKiroAgents(settings, probeEnvironment).pipe(
+            probeKiroCapabilities(settings, probeEnvironment).pipe(
               Effect.timeoutOption(
                 resolveProviderProbeTimeoutMs("kiro", AUTH_PROBE_TIMEOUT_MS, environment),
               ),
@@ -517,6 +583,7 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
         : { message: "Could not confirm the Kiro sign-in. Run `kiro-cli whoami` to check." }),
     },
     listed,
-    agents,
+    capabilities?.agents,
+    capabilities?.nativeSessions,
   );
 });
