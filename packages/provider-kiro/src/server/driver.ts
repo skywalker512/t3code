@@ -116,6 +116,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     } satisfies KiroSettings;
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const catalog = yield* makeKiroCatalog();
+    const contextWindows = new Map<string, number>();
     const diskSkills = (cwd: string | undefined) =>
       discoverKiroSkills({ cwd, environment: processEnv }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -139,7 +140,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialKiroProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkProvider: checkKiroProviderStatus(effectiveConfig, processEnv).pipe(
+      checkProvider: checkKiroProviderStatus(effectiveConfig, processEnv, contextWindows).pipe(
         Effect.map(stampIdentity),
         Effect.flatMap((checked) => applyCatalog(checked)),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -178,6 +179,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
           snapshot.getSnapshot.pipe(Effect.map((current) => kiroDefaultModelId(current.models))),
           catalog,
           diskSkills,
+          contextWindows,
         ).create({
           instanceId,
           displayName,

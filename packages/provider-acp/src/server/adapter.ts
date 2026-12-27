@@ -539,6 +539,13 @@ export interface AcpAdapterFlavor {
    * nor count as it starting.
    */
   readonly ignoreSessionUpdate?: (notification: EffectAcpSchema.SessionNotification) => boolean;
+  /**
+   * Context usage an agent reports some other way than `usage_update` (Kiro's
+   * `session_info_update` metadata).
+   */
+  readonly contextUsageFromSessionUpdate?: (
+    notification: EffectAcpSchema.SessionNotification,
+  ) => ThreadTokenUsageSnapshot | undefined;
   readonly onAvailableCommandsUpdate?: (
     commands: ReadonlyArray<EffectAcpSchema.AvailableCommand>,
   ) => Effect.Effect<void>;
@@ -8281,9 +8288,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ) {
               yield* applySteerBoundaryUpdate(context, notification);
             }
-            const stateEvent = parseSessionUpdateEvent(notification).events.find(
-              (event) => event._tag === "UsageUpdated" || event._tag === "SessionInfoUpdated",
-            );
+            const flavorUsage = flavor.contextUsageFromSessionUpdate?.(notification);
+            const stateEvent =
+              flavorUsage === undefined
+                ? parseSessionUpdateEvent(notification).events.find(
+                    (event) => event._tag === "UsageUpdated" || event._tag === "SessionInfoUpdated",
+                  )
+                : { _tag: "UsageUpdated" as const, usage: flavorUsage };
             if (stateEvent === undefined) return;
             if (stateEvent._tag === "UsageUpdated") {
               yield* Ref.update(contextUsageBySessionId, (current) =>

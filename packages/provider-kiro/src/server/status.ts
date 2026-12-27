@@ -259,6 +259,7 @@ const KiroModelList = Schema.fromJsonString(
       Schema.Struct({
         model_id: Schema.String,
         model_name: Schema.optional(Schema.String),
+        context_window_tokens: Schema.optional(Schema.NullOr(Schema.Number)),
       }),
     ),
     default_model: Schema.optional(Schema.String),
@@ -274,10 +275,17 @@ const decodeKiroModelList = Schema.decodeUnknownOption(KiroModelList);
  */
 function kiroModelsFromList(
   output: { readonly code: number; readonly stdout: string } | undefined,
+  contextWindows: Map<string, number> | undefined,
 ): ReadonlyArray<ServerProviderModel> | undefined {
   if (output === undefined || output.code !== 0) return undefined;
   const list = Option.getOrUndefined(decodeKiroModelList(output.stdout.trim()));
   if (list === undefined || list.models.length === 0) return undefined;
+  contextWindows?.clear();
+  for (const { model_id, context_window_tokens: window } of list.models) {
+    if (window != null && Number.isSafeInteger(window) && window > 0) {
+      contextWindows?.set(model_id, window);
+    }
+  }
   const defaultId = list.default_model ?? KIRO_FALLBACK_DEFAULT_MODEL;
   const listedDefault = list.models.find((model) => model.model_id === defaultId);
   const defaultModel: ServerProviderModel = {
@@ -398,6 +406,8 @@ const probeKiroAgents = Effect.fn("KiroProvider.probeKiroAgents")(function* (
 export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(function* (
   settings: KiroSettings,
   environment: NodeJS.ProcessEnv,
+  /** Filled from the model list, by Kiro model id. */
+  contextWindows?: Map<string, number>,
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   if (!settings.enabled) {
@@ -478,7 +488,9 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
               Effect.timeoutOption(
                 resolveProviderProbeTimeoutMs("kiro", AUTH_PROBE_TIMEOUT_MS, environment),
               ),
-              Effect.map((output) => kiroModelsFromList(Option.getOrUndefined(output))),
+              Effect.map((output) =>
+                kiroModelsFromList(Option.getOrUndefined(output), contextWindows),
+              ),
               Effect.orElseSucceed(() => undefined),
             ),
             probeKiroAgents(settings, probeEnvironment).pipe(

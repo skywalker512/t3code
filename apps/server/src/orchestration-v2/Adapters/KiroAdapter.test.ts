@@ -285,6 +285,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
   readonly onConfigOptionsObserved?: Effect.Effect<void>;
   readonly testHooks?: Parameters<typeof makeKiroAdapter>[0]["testHooks"];
   readonly catalog?: KiroCatalog;
+  readonly contextWindows?: ReadonlyMap<string, number>;
   /** The user's message; defaults to "Say hello". */
   readonly text?: string;
   /** Wraps the runtime's `session/cancel` send. */
@@ -361,6 +362,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
       ),
     ...(input.testHooks === undefined ? {} : { testHooks: input.testHooks }),
     ...(input.catalog === undefined ? {} : { catalog: input.catalog }),
+    ...(input.contextWindows === undefined ? {} : { contextWindows: input.contextWindows }),
   });
   // Held frames must not outlive a failed drive and wedge teardown.
   yield* Effect.addFinalizer(() => Effect.sync(() => input.replayGate?.releaseAll()));
@@ -557,6 +559,75 @@ describe("KiroAdapter", () => {
         }),
     }).pipe(Effect.provide(testLayer)),
   );
+
+  it.effect("turns Kiro's context percentage into tokens of the session model's window", () => {
+    // Shaped like kiro-cli 3.14's reading; only some repeat the threshold.
+    const reading = (usagePercentage: number, summarizationThreshold?: number) =>
+      update({
+        sessionUpdate: "session_info_update",
+        _meta: {
+          kiro: {
+            kind: "context_usage",
+            contextUsage: {
+              usagePercentage,
+              ...(summarizationThreshold === undefined ? {} : { summarizationThreshold }),
+            },
+          },
+        },
+      });
+    const switchTo = (model: string): ReadonlyArray<Frame> => [
+      setConfig("model", model),
+      configResult([modeOption, modelOption(model), autopilotOption("off")]),
+    ];
+    const turn = (frame: Frame): ReadonlyArray<Frame> => [
+      turnPrompt,
+      frame,
+      answer("session/prompt", { stopReason: "end_turn" }),
+    ];
+    return runKiroScript({
+      scenario: "context-usage",
+      contextWindows: new Map([
+        ["auto", 1_000_000],
+        ["claude-sonnet", 200_000],
+      ]),
+      frames: [
+        ...openSessionFrames({
+          initialize: KIRO_V3_INITIALIZE,
+          configOptions: [modeOption, modelOption("auto"), autopilotOption("on")],
+        }),
+        ...turn(reading(1.3781, 40)),
+        ...switchTo("claude-sonnet"),
+        ...turn(reading(10)),
+        ...switchTo("unlisted"),
+        ...turn(reading(50)),
+        ...closeSession,
+      ],
+      drive: ({ events, startTurnOn }) =>
+        Effect.gen(function* () {
+          const readingAfter = Effect.fnUntraced(function* (ordinal: number, model: string) {
+            yield* startTurnOn(ordinal, model);
+            return (yield* collectTurn(events)).findLast(
+              (event) => event.type === "provider_thread.updated",
+            )?.providerThread.contextUsage;
+          });
+          assert.deepEqual(yield* readingAfter(1, "default"), {
+            usedTokens: 13_781,
+            maxTokens: 1_000_000,
+            compactsAutomatically: true,
+            autoCompactThreshold: 400_000,
+          });
+          const switched = {
+            usedTokens: 20_000,
+            maxTokens: 200_000,
+            compactsAutomatically: true,
+            autoCompactThreshold: 80_000,
+          };
+          assert.deepEqual(yield* readingAfter(2, "claude-sonnet"), switched);
+          // No window for this model, so the last reading stays as it was.
+          assert.deepEqual(yield* readingAfter(3, "unlisted"), switched);
+        }),
+    }).pipe(Effect.provide(testLayer));
+  });
 
   it.effect("sets the thread's effort once the model write advertises it, and after a switch", () =>
     runKiroScript({
