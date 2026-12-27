@@ -2593,6 +2593,7 @@ export default function ChatView(props: ChatViewProps) {
     return result;
   };
 
+  const autoScrollToBottom = useClientSettings((settings) => settings.autoScrollToBottom);
   const {
     showScrollToBottom,
     timelineLiveFollowEnabled,
@@ -2623,6 +2624,7 @@ export default function ChatView(props: ChatViewProps) {
     timelineEntries,
     timelineAnchorMessageId,
     setTimelineAnchor,
+    autoScrollToBottom,
   });
 
   useFocusComposerOnThreadOpen(

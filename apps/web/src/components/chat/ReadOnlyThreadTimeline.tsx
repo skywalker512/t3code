@@ -13,6 +13,7 @@ import type {
 import { useRef, useState, type ReactNode } from "react";
 
 import { useIncrementalTimelineEntries } from "~/hooks/useIncrementalTimelineEntries";
+import { useClientSettings } from "~/hooks/useSettings";
 import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { useTheme } from "~/hooks/useTheme";
@@ -85,6 +86,7 @@ export function ReadOnlyThreadTimeline(props: {
   const workStartedAt =
     deriveActiveWorkStartedAt(activityRun, runtime, null) ?? runlessWorkStartedAt;
   const runningRunId = runtime?.activeRunId ?? null;
+  const autoScrollToBottom = useClientSettings((settings) => settings.autoScrollToBottom);
   const follow = useTimelineFollow({
     legendListRef: listRef,
     composerTimelineInset: 0,
@@ -101,6 +103,7 @@ export function ReadOnlyThreadTimeline(props: {
     timelineEntries: entries,
     timelineAnchorMessageId: null,
     setTimelineAnchor: ignore,
+    autoScrollToBottom,
   });
   const scrollToEnd = useStableCallback(() => follow.scrollToEnd(true));
   return (

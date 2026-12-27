@@ -616,6 +616,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     DEFAULT_UNIFIED_SETTINGS.openThreadsAtLastUserMessage
       ? [gt`Open threads at your last message`]
       : []),
+    ...(settings.autoScrollToBottom !== DEFAULT_UNIFIED_SETTINGS.autoScrollToBottom
+      ? [gt`Auto-scroll to bottom`]
+      : []),
     ...(settings.screenReaderAnnouncements !== DEFAULT_UNIFIED_SETTINGS.screenReaderAnnouncements
       ? [gt`Screen reader announcements`]
       : []),
@@ -753,6 +756,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       fileLinkOpenTarget: DEFAULT_UNIFIED_SETTINGS.fileLinkOpenTarget,
       toolCallVisibility: DEFAULT_UNIFIED_SETTINGS.toolCallVisibility,
       openThreadsAtLastUserMessage: DEFAULT_UNIFIED_SETTINGS.openThreadsAtLastUserMessage,
+      autoScrollToBottom: DEFAULT_UNIFIED_SETTINGS.autoScrollToBottom,
       screenReaderAnnouncements: DEFAULT_UNIFIED_SETTINGS.screenReaderAnnouncements,
       screenReaderWindowTitle: DEFAULT_UNIFIED_SETTINGS.screenReaderWindowTitle,
       environmentIdentificationMode: DEFAULT_UNIFIED_SETTINGS.environmentIdentificationMode,
@@ -1647,6 +1651,31 @@ export function ChatSettingsPanel() {
                 updateSettings({ openThreadsAtLastUserMessage: Boolean(checked) })
               }
               aria-label={gt`Open threads at your last message`}
+            />
+          }
+        />
+        <SettingsRow
+          {...setting("auto-scroll-to-bottom")}
+          description={gt`Follow new messages and activity to the bottom while streaming. When off, your view stays put while replies stream below.`}
+          resetAction={
+            settings.autoScrollToBottom !== DEFAULT_UNIFIED_SETTINGS.autoScrollToBottom ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset auto-scroll to bottom to default`}
+                onClick={() =>
+                  updateSettings({
+                    autoScrollToBottom: DEFAULT_UNIFIED_SETTINGS.autoScrollToBottom,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.autoScrollToBottom}
+              onCheckedChange={(checked) =>
+                updateSettings({ autoScrollToBottom: Boolean(checked) })
+              }
+              aria-label={gt`Auto-scroll to bottom`}
             />
           }
         />

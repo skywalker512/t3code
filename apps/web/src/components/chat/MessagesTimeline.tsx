@@ -529,6 +529,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const openAtLastUserMessage = useClientSettings(
     (settings) => settings.openThreadsAtLastUserMessage,
   );
+  const autoScrollToBottom = useClientSettings((settings) => settings.autoScrollToBottom);
   // Snapshot restore positions on identity changes; ongoing scroll writes must not move them.
   // Find open at the opening is part of the snapshot: opening find later
   // announces its own navigation (threadFindStore's announceOpening).
@@ -1052,12 +1053,26 @@ const ConversationTimeline = memo(function ConversationTimeline({
       onAnchorSizeChanged(anchorMessageId, size);
     }
   };
-  const anchoredEndSpaceConfig = resolveChatListAnchoredEndSpace(
-    rows,
-    anchorMessageId,
-    (row) => (row.kind === "message" && row.message.role === "user" ? row.message.id : null),
-    { anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET },
-  );
+  const anchoredEndSpaceConfig = (() => {
+    if (anchorMessageId === null) return undefined;
+    if (!autoScrollToBottom) {
+      const anchorIndex = rows.findIndex(
+        (row) =>
+          row.kind === "message" &&
+          row.message.role === "user" &&
+          row.message.id === anchorMessageId,
+      );
+      return anchorIndex >= 0
+        ? { anchorIndex, anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET }
+        : undefined;
+    }
+    return resolveChatListAnchoredEndSpace(
+      rows,
+      anchorMessageId,
+      (row) => (row.kind === "message" && row.message.role === "user" ? row.message.id : null),
+      { anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET },
+    );
+  })();
   const anchoredEndSpace = anchoredEndSpaceConfig
     ? {
         ...anchoredEndSpaceConfig,

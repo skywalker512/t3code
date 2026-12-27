@@ -619,6 +619,14 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "auto-scroll-to-bottom",
+    title: msg("Auto-scroll to bottom"),
+    to: "/settings/chat",
+    searchTerms: [
+      msg("scroll auto-scroll follow bottom streaming stick pin stay put reading position"),
+    ],
+  },
+  {
     id: "tool-call-visibility",
     title: msg("Tool calls in chat"),
     to: "/settings/chat",
