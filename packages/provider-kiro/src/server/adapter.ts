@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntime";
 import type { KiroSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -168,6 +169,68 @@ const kiroForkFromTurn = {
   forkMeta: (messageId: string) => ({ kiro: { messageId } }),
 };
 
+const decodeKiroContextUsage = Schema.decodeUnknownOption(
+  Schema.Struct({
+    kiro: Schema.Struct({
+      kind: Schema.Literal("context_usage"),
+      contextUsage: Schema.Struct({
+        usagePercentage: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+        summarizationThreshold: Schema.optional(Schema.Finite),
+      }),
+    }),
+  }),
+);
+
+/**
+ * Kiro reports context as a percentage of the session model's window, in
+ * `session_info_update` metadata, and names no window. A session whose model
+ * or window is unknown (a sub-agent's, or before the model list loads) reports
+ * nothing. Adapted from TinBane's pingdotgg/t3code#30566.
+ */
+function makeKiroContextUsage(windows: ReadonlyMap<string, number>) {
+  const sessions = new Map<string, { model?: string; threshold?: number | undefined }>();
+  const session = (sessionId: string) => {
+    const state = sessions.get(sessionId) ?? {};
+    sessions.set(sessionId, state);
+    return state;
+  };
+  const setModel = (sessionId: string, model: string) => {
+    session(sessionId).model = model;
+  };
+  return {
+    setModel,
+    /** Follows a model Kiro changes itself; returns the notification unchanged. */
+    observe: (notification: EffectAcpSchema.SessionNotification) => {
+      if (notification.update.sessionUpdate === "config_option_update") {
+        const option = findKiroModelOption(notification.update.configOptions);
+        if (option?.type === "select") setModel(notification.sessionId, option.currentValue);
+      }
+      return notification;
+    },
+    fromUpdate: (
+      notification: EffectAcpSchema.SessionNotification,
+    ): ThreadTokenUsageSnapshot | undefined => {
+      const { sessionId, update } = notification;
+      if (update.sessionUpdate !== "session_info_update") return undefined;
+      const usage = Option.getOrUndefined(decodeKiroContextUsage(update._meta))?.kiro.contextUsage;
+      const state = sessions.get(sessionId);
+      if (usage === undefined || state === undefined) return undefined;
+      // Only some readings repeat the threshold.
+      state.threshold = usage.summarizationThreshold ?? state.threshold;
+      const maxTokens = state.model === undefined ? undefined : windows.get(state.model);
+      if (maxTokens === undefined) return undefined;
+      const tokens = (percentage: number) => Math.round((percentage / 100) * maxTokens);
+      return {
+        usedTokens: tokens(usage.usagePercentage),
+        maxTokens,
+        ...(state.threshold !== undefined && state.threshold > 0
+          ? { compactsAutomatically: true, autoCompactThreshold: tokens(state.threshold) }
+          : {}),
+      };
+    },
+  };
+}
+
 export interface KiroAdapterOptions {
   readonly instanceId: Parameters<typeof makeAcpAdapter>[0]["instanceId"];
   readonly settings: KiroSettings;
@@ -179,6 +242,8 @@ export interface KiroAdapterOptions {
    * default). Absent, it is `auto`.
    */
   readonly defaultModel?: Effect.Effect<string>;
+  /** Context window per Kiro model id, filled by the provider's `--list-models` check. */
+  readonly contextWindows?: ReadonlyMap<string, number>;
   /** Where the adapter records what Kiro sessions advertise; the driver publishes it. */
   readonly catalog?: KiroCatalog;
   /** The skills on disk for a thread's folder, known before Kiro advertises them. */
@@ -326,11 +391,20 @@ const applyKiroAgent = Effect.fn("KiroAdapter.applyKiroAgent")(function* (
 });
 
 const applyKiroModelSelection =
-  (defaultModel: Effect.Effect<string>): NonNullable<AcpAdapterFlavor["applyModelSelection"]> =>
-  ({ runtime, modelSelection }) =>
+  (
+    defaultModel: Effect.Effect<string>,
+    onModel: (sessionId: string, model: string) => void,
+  ): NonNullable<AcpAdapterFlavor["applyModelSelection"]> =>
+  ({ runtime, startResult, modelSelection }) =>
     applyKiroAgent(runtime, modelSelection).pipe(
       Effect.flatMap((agentSwitched) =>
         applyKiroModel(runtime, modelSelection, defaultModel, agentSwitched),
+      ),
+      Effect.tap((appliedModel) =>
+        // No applied model means a new session on Kiro's default.
+        (appliedModel === undefined ? defaultModel : Effect.succeed(appliedModel)).pipe(
+          Effect.map((model) => onModel(startResult.sessionId, model)),
+        ),
       ),
       Effect.tap((appliedModel) => applyKiroEffort(runtime, modelSelection, appliedModel)),
     );
@@ -547,6 +621,7 @@ function makeKiroAcpAdapterFlavor(
       });
     });
   const stripSteeringNote = makeKiroSteeringNoteFilter();
+  const contextUsage = makeKiroContextUsage(options.contextWindows ?? new Map());
   return {
     driver: KIRO_PROVIDER,
     runtimeHarness: "Kiro",
@@ -560,7 +635,8 @@ function makeKiroAcpAdapterFlavor(
     promptFailure: kiroPromptFailure,
     ignoreSessionUpdate: makeKiroCloudConfigFilter(),
     normalizeSessionUpdate: (notification) =>
-      stripSteeringNote(normalizeKiroSessionUpdate(notification)),
+      contextUsage.observe(stripSteeringNote(normalizeKiroSessionUpdate(notification))),
+    contextUsageFromSessionUpdate: contextUsage.fromUpdate,
     extractSubagentUpdate: extractKiroSubagentUpdate,
     onAvailableCommandsUpdate: (commands) => recordKiroCommands(catalog, commands),
     onSessionConfigurationUpdate: (configOptions) => recordKiroModelEffort(catalog, configOptions),
@@ -574,6 +650,7 @@ function makeKiroAcpAdapterFlavor(
     modelOptionArrivesLate: true,
     applyModelSelection: applyKiroModelSelection(
       options.defaultModel ?? Effect.succeed(KIRO_FALLBACK_DEFAULT_MODEL),
+      contextUsage.setModel,
     ),
     // The generic option loop runs after the model write, and an agent write
     // there would put the agent's own model back.
@@ -626,6 +703,7 @@ export const makeKiroAdapterDriver = (
   defaultModel: Effect.Effect<string>,
   catalog: KiroCatalog,
   diskSkills: NonNullable<KiroAdapterOptions["diskSkills"]>,
+  contextWindows: ReadonlyMap<string, number>,
 ): ProviderAdapterDriver<KiroSettings, KiroAdapterDriverEnv> => ({
   create: Effect.fn("KiroAdapterDriver.create")(
     function* (input: ProviderAdapterDriverCreateInput<KiroSettings>) {
@@ -641,6 +719,7 @@ export const makeKiroAdapterDriver = (
         defaultModel,
         catalog,
         diskSkills,
+        contextWindows,
         nativeLogging: (threadId) =>
           makeNativeLogger({
             nativeEventLogger: providerEventLoggers.native,
