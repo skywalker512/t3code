@@ -26,6 +26,10 @@ const devElectronCommand =
 const clerkPublishableKey = repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim();
 const clerkJwtTemplate = repoEnv.T3CODE_CLERK_JWT_TEMPLATE?.trim();
 const relayUrl = repoEnv.T3CODE_RELAY_URL?.trim();
+const desktopUpdateRepository =
+  process.env.T3CODE_DESKTOP_UPDATE_REPOSITORY?.trim() ||
+  process.env.GITHUB_REPOSITORY?.trim() ||
+  "";
 const connectConfig: DesktopBridge["connectConfig"] =
   clerkPublishableKey && clerkJwtTemplate && relayUrl
     ? { clerkPublishableKey, clerkJwtTemplate, relayUrl }
@@ -33,6 +37,7 @@ const connectConfig: DesktopBridge["connectConfig"] =
 const publicConfigDefine = {
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(clerkPublishableKey ?? ""),
   __T3CODE_BUILD_CONNECT_CONFIG__: JSON.stringify(connectConfig),
+  __T3CODE_BUILD_DESKTOP_UPDATE_REPOSITORY__: JSON.stringify(desktopUpdateRepository),
 };
 
 // vp pack uses Rolldown directly, without Vite's ?raw loader.

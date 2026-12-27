@@ -16,7 +16,11 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 
 import { createInitialDesktopUpdateState } from "../updates/updateMachine.ts";
-import { listen, resolveStartupRecoveryOffer } from "./DesktopStartupRecovery.ts";
+import {
+  listen,
+  resolveDesktopReleasesUrl,
+  resolveStartupRecoveryOffer,
+} from "./DesktopStartupRecovery.ts";
 
 const updateState = (patch: Partial<DesktopUpdateState>): DesktopUpdateState => ({
   ...createInitialDesktopUpdateState(
@@ -35,6 +39,16 @@ it("does not offer a downgrade after a startup failure", () => {
       "generic",
     ),
   ).toEqual({ _tag: "Releases" });
+});
+
+it("resolves startup recovery releases URL from configured repository", () => {
+  expect(resolveDesktopReleasesUrl("skywalker512/t3code")).toBe(
+    "https://github.com/skywalker512/t3code/releases",
+  );
+  expect(resolveDesktopReleasesUrl("")).toBe("https://github.com/pingdotgg/t3code/releases");
+  expect(resolveDesktopReleasesUrl("invalid/repo/extra")).toBe(
+    "https://github.com/pingdotgg/t3code/releases",
+  );
 });
 
 it.effect.each([false, true])("shows a refusal after a crash (started: %s)", (started) =>
