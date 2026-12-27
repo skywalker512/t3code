@@ -1,0 +1,283 @@
+name: Fork Desktop Release (macOS arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semver release version (e.g. 0.1.19). Leave blank to auto-increment patch version."
+        required: false
+        type: string
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        default: false
+        type: boolean
+      skip_launch_check:
+        description: "Skip launching the packaged DMG for smoke verification"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: fork-release-desktop
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release_mac_arm64:
+    name: Build & Publish macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
+      T3CODE_TELEMETRY_CHANNEL: dev
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          base_version="$(jq -r '.version' apps/desktop/package.json)"
+          if [[ -n "${INPUT_VERSION// }" ]]; then
+            version="${INPUT_VERSION#v}"
+          else
+            # Pick the highest stable vX.Y.Z between apps/desktop/package.json and existing fork releases, then bump patch.
+            latest_tag="$(gh release list --limit 50 --json tagName --jq '[.[].tagName | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // ""')"
+            candidate="$base_version"
+            if [[ -n "$latest_tag" ]]; then
+              latest_ver="${latest_tag#v}"
+              highest="$(printf '%s\n%s\n' "$base_version" "$latest_ver" | sort -V | tail -n 1)"
+              candidate="$highest"
+            fi
+            IFS='.' read -r major minor patch <<< "$candidate"
+            version="${major}.${minor}.$((patch + 1))"
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must be plain semver X.Y.Z (got '$version')."
+            exit 1
+          fi
+
+          tag="v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists in $GH_REPO. Pass a newer version."
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $version (tag: $tag)"
+
+      - name: Cache resource monitor
+        id: resource_monitor_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor
+          key: fork-resource-monitor-aarch64-apple-darwin-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
+
+      - name: Setup Rust
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - name: Build resource monitor
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...
+          save-pnpm-store: false
+
+      - name: Align package versions to release version
+        shell: bash
+        run: node scripts/update-release-package-versions.ts "${{ steps.version.outputs.version }}"
+
+      - name: Build desktop bundle
+        shell: bash
+        run: vp run build:desktop
+
+      - name: Package macOS arm64 desktop artifact
+        id: package
+        shell: bash
+        env:
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          args=(
+            --platform mac
+            --target dmg
+            --arch arm64
+            --build-version "${{ steps.version.outputs.version }}"
+            --skip-build
+            --verbose
+          )
+
+          has_all() {
+            for value in "$@"; do
+              if [[ -z "$value" ]]; then
+                return 1
+              fi
+            done
+            return 0
+          }
+
+          if has_all "$CSC_LINK" "$CSC_KEY_PASSWORD" "$APPLE_API_KEY" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER"; then
+            if ! has_all "$APPLE_TEAM_ID" "$MACOS_PROVISIONING_PROFILE"; then
+              echo "::error::macOS signing secrets are set, but APPLE_TEAM_ID or MACOS_PROVISIONING_PROFILE is missing."
+              exit 1
+            fi
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key_path")
+            export APPLE_API_KEY="$key_path"
+
+            profile_path="$RUNNER_TEMP/t3code.provisionprofile"
+            printf '%s' "$MACOS_PROVISIONING_PROFILE" | base64 -D > "$profile_path"
+            security cms -D -i "$profile_path" >/dev/null
+            export T3CODE_APPLE_TEAM_ID="$APPLE_TEAM_ID"
+            export T3CODE_MACOS_PROVISIONING_PROFILE="$profile_path"
+            args+=(--signed)
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "macOS Developer ID signing and notarization enabled."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "macOS signing secrets not configured; producing ad-hoc signed build."
+          fi
+
+          vp run dist:desktop:artifact "${args[@]}"
+
+      - name: Verify update feed and smoke-test DMG
+        shell: bash
+        env:
+          EXPECTED_REPO: ${{ github.repository }}
+          SKIP_LAUNCH_CHECK: ${{ inputs.skip_launch_check }}
+        run: |
+          set -euo pipefail
+          mount="$RUNNER_TEMP/desktop-verify-dmg"
+          dmg="$(ls release/*.dmg | head -n 1)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount" -force >/dev/null || true' EXIT
+
+          app="$(ls -d "$mount"/*.app | head -n 1)"
+          update_yml="$app/Contents/Resources/app-update.yml"
+          if [[ ! -f "$update_yml" ]]; then
+            echo "::error::Missing $update_yml in packaged app."
+            exit 1
+          fi
+          echo "=== app-update.yml ==="
+          cat "$update_yml"
+
+          expected_owner="${EXPECTED_REPO%%/*}"
+          expected_repo="${EXPECTED_REPO#*/}"
+          grep -qE "^provider:\s*github$" "$update_yml"
+          grep -qE "^owner:\s*${expected_owner}$" "$update_yml"
+          grep -qE "^repo:\s*${expected_repo}$" "$update_yml"
+
+          if [[ "$SKIP_LAUNCH_CHECK" != "true" ]]; then
+            executable="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")"
+            node scripts/smoke-desktop-app.ts \
+              --artifacts-dir "$RUNNER_TEMP/desktop-launch-check" \
+              --executable "$app/Contents/MacOS/$executable"
+          fi
+
+      - name: Upload launch check output on failure
+        if: failure() && inputs.skip_launch_check != true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-launch-check-mac-arm64
+          path: ${{ runner.temp }}/desktop-launch-check
+          if-no-files-found: ignore
+
+      - name: Collect release assets and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-publish
+          shopt -s nullglob
+          for pattern in "release/*.dmg" "release/*.zip" "release/*.blockmap" "release/latest-mac.yml"; do
+            for file in $pattern; do
+              cp "$file" release-publish/
+            done
+          done
+
+          ls -la release-publish
+          if [[ ! -f release-publish/latest-mac.yml ]]; then
+            echo "::error::Missing release-publish/latest-mac.yml"
+            exit 1
+          fi
+
+          (cd release-publish && shasum -a 256 *.dmg *.zip > SHA256SUMS)
+          cat release-publish/SHA256SUMS
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          SIGNED: ${{ steps.package.outputs.signed }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## T3 Code Fork Desktop (${TAG} — macOS Apple Silicon)"
+            echo ""
+            echo "Self-controlled desktop build from \`${GH_REPO}\` (commit \`${GITHUB_SHA::10}\`)."
+            echo ""
+            echo "### Highlights"
+            echo "- Update feed points exclusively to \`${GH_REPO}\` (upstream \`pingdotgg/t3code\` will not overwrite this build)."
+            echo "- Includes Kiro adapter fixes: skill menu (\`$\` / \`/\`), dynamic reasoning effort levels (including \`claude-sonnet-5.6\`), and context window usage."
+            echo ""
+            echo "### Install (macOS arm64)"
+            echo "1. Download \`T3-Code-${VERSION}-arm64.dmg\` and drag **T3 Code (Beta).app** into \`/Applications\`."
+            if [[ "$SIGNED" != "true" ]]; then
+              echo "2. Because this release is **ad-hoc signed** (no Apple Developer ID certificate configured), clear the quarantine attribute once before opening:"
+              echo '   ```bash'
+              echo '   xattr -cr "/Applications/T3 Code (Beta).app"'
+              echo '   ```'
+              echo ""
+              echo "> **Note on in-app auto-updates (macOS):** This app checks \`${GH_REPO}\` for updates. Until an Apple Developer ID signing certificate is configured in repository secrets, macOS Squirrel.Mac will reject ad-hoc signed in-place updates; download the latest \`.dmg\` from this Releases page to upgrade."
+            fi
+          } > "$notes_file"
+
+          release_args=(
+            "$TAG"
+            release-publish/*
+            --target "$GITHUB_SHA"
+            --title "T3 Code ${TAG} (macOS arm64)"
+            --notes-file "$notes_file"
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            release_args+=(--prerelease)
+          else
+            release_args+=(--latest)
+          fi
+
+          gh release create "${release_args[@]}"

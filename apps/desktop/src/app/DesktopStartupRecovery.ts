@@ -22,7 +22,31 @@ import * as DesktopState from "./DesktopState.ts";
 import { escapeHtml, renderHtml } from "../DesktopHtml.ts";
 import recoveryTemplate from "./startupRecovery.html?raw";
 
-const RELEASES_URL = "https://github.com/pingdotgg/t3code/releases";
+declare const __T3CODE_BUILD_DESKTOP_UPDATE_REPOSITORY__: string | undefined;
+
+const DEFAULT_RELEASES_REPOSITORY = "pingdotgg/t3code";
+const GITHUB_REPOSITORY_SEGMENT = /^[A-Za-z0-9._-]+$/u;
+
+function isValidRepositorySegment(value: string | undefined): value is string {
+  return (
+    value !== undefined && value !== "." && value !== ".." && GITHUB_REPOSITORY_SEGMENT.test(value)
+  );
+}
+
+export function resolveDesktopReleasesUrl(
+  repository: string | undefined = typeof __T3CODE_BUILD_DESKTOP_UPDATE_REPOSITORY__ === "string"
+    ? __T3CODE_BUILD_DESKTOP_UPDATE_REPOSITORY__
+    : undefined,
+): string {
+  const configured = repository?.trim() ?? "";
+  const [owner, name, ...extra] = configured.split("/");
+  const releaseRepository =
+    isValidRepositorySegment(owner) && isValidRepositorySegment(name) && extra.length === 0
+      ? configured
+      : DEFAULT_RELEASES_REPOSITORY;
+  return `https://github.com/${releaseRepository}/releases`;
+}
+
 // Buttons are plain links to this host; will-navigate cancels them and runs the action.
 const ACTION_ORIGIN = "https://startup-recovery.invalid";
 
@@ -213,7 +237,7 @@ export const listen: Effect.Effect<
         return;
       }
       case "releases":
-        yield* electronShell.openExternal(RELEASES_URL);
+        yield* electronShell.openExternal(resolveDesktopReleasesUrl());
         return;
       case "copy": {
         const failure = yield* Ref.get(failureRef);
