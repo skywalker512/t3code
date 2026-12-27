@@ -28,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as EffectAcpSchema from "effect-acp/compat";
@@ -58,7 +59,10 @@ import {
   kiroApprovalOptions,
   kiroAutopilotValue,
   kiroPermissionDisposition,
+  type KiroCatalog,
   makeKiroAdapter,
+  makeKiroCatalog,
+  withKiroCatalog,
 } from "@t3tools/provider-kiro/testing";
 
 const testLayer = AdapterHarness.testLayer();
@@ -280,6 +284,9 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
   readonly replayGate?: ProviderReplayGate;
   readonly onConfigOptionsObserved?: Effect.Effect<void>;
   readonly testHooks?: Parameters<typeof makeKiroAdapter>[0]["testHooks"];
+  readonly catalog?: KiroCatalog;
+  /** The user's message; defaults to "Say hello". */
+  readonly text?: string;
   /** Wraps the runtime's `session/cancel` send. */
   readonly wrapCancel?: (
     send: AcpSessionRuntime.AcpSessionRuntime["Service"]["cancel"],
@@ -353,6 +360,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
         })),
       ),
     ...(input.testHooks === undefined ? {} : { testHooks: input.testHooks }),
+    ...(input.catalog === undefined ? {} : { catalog: input.catalog }),
   });
   // Held frames must not outlive a failed drive and wedge teardown.
   yield* Effect.addFinalizer(() => Effect.sync(() => input.replayGate?.releaseAll()));
@@ -380,7 +388,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
       ordinal: number,
       model: string,
       options?: ModelSelection["options"],
-      text = "Say hello",
+      text = input.text ?? "Say hello",
     ): ProviderAdapterTurnInput => {
       const suffix = `${threadId}:${ordinal}`;
       const turnSelection = { instanceId, model, ...(options === undefined ? {} : { options }) };
@@ -735,6 +743,90 @@ describe("KiroAdapter", () => {
         }),
     }).pipe(Effect.provide(testLayer));
   });
+
+  it.effect("publishes advertised skills and effort, and sends $skill as /skill", () =>
+    Effect.gen(function* () {
+      const catalog = yield* makeKiroCatalog();
+      const command = (name: string, type: string, origin: string) => ({
+        name,
+        description: `${name} description`,
+        _meta: { kiro: { type, resource: { source: { origin } } } },
+      });
+      yield* runKiroScript({
+        scenario: "skills-and-effort",
+        catalog,
+        text: "$ppt make slides, not $km",
+        frames: [
+          ...openSessionFrames({
+            initialize: KIRO_V3_INITIALIZE,
+            configOptions: [modeOption, autopilotOption("on")],
+          }),
+          update({
+            sessionUpdate: "config_option_update",
+            configOptions: [
+              modeOption,
+              {
+                ...kiroModelOption("auto"),
+                options: [
+                  kiroModelChoice("auto", "Auto"),
+                  kiroModelChoice("claude-future-9", "Claude Future 9", {
+                    levels: ["low", "max"],
+                    defaultLevel: "max",
+                  }),
+                ],
+              },
+              autopilotOption("off"),
+            ],
+          }),
+          update({
+            sessionUpdate: "available_commands_update",
+            availableCommands: [
+              command("general-task-execution", "custom-agent", "bundled"),
+              command("ppt", "skill", "user"),
+              command("local-only", "skill", "workspace"),
+              command("review", "prompt", "user"),
+              command("compact", "prompt", "bundled"),
+            ],
+          }),
+          outbound("session/prompt", {
+            sessionId: SESSION_ID,
+            prompt: [{ type: "text", text: "/ppt make slides, not $km" }],
+          }),
+          answer("session/prompt", { stopReason: "end_turn" }),
+          ...closeSession,
+        ],
+        drive: ({ events, startTurn }) =>
+          Effect.gen(function* () {
+            yield* SubscriptionRef.changes(catalog).pipe(
+              Stream.filter((live) => live.skills.length > 0),
+              Stream.runHead,
+            );
+            yield* startTurn;
+            assert.equal(terminalStatus(yield* collectTurn(events)), "completed");
+          }),
+      });
+      const draft: Parameters<typeof withKiroCatalog>[0] = {
+        skills: [],
+        slashCommands: [],
+        models: [{ slug: "claude-future-9", name: "Future", isCustom: false, capabilities: null }],
+      };
+      const published = withKiroCatalog(draft, yield* SubscriptionRef.get(catalog), []);
+      assert.deepEqual(
+        published.skills.map((skill) => skill.name),
+        ["ppt"],
+      );
+      assert.deepEqual(
+        published.slashCommands.map((entry) => entry.name),
+        ["compact", "review"],
+      );
+      const [effort] = published.models[0]?.capabilities?.optionDescriptors ?? [];
+      assert.equal(effort?.id, "reasoningEffort");
+      assert.deepEqual(effort?.type === "select" ? effort.options.map((entry) => entry.id) : [], [
+        "low",
+        "max",
+      ]);
+    }).pipe(Effect.provide(testLayer)),
+  );
 
   it.effect("answers a stale 'this session' approval with Kiro's allow_once", () =>
     runKiroScript({
