@@ -33,6 +33,11 @@ jobs:
     env:
       T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
       T3CODE_TELEMETRY_CHANNEL: dev
+      # Public client-side T3 Connect config (same public values shipped in official builds; overridable via repo vars).
+      T3CODE_RELAY_URL: ${{ vars.T3CODE_RELAY_URL || 'https://relay.t3.codes' }}
+      T3CODE_CLERK_PUBLISHABLE_KEY: ${{ vars.T3CODE_CLERK_PUBLISHABLE_KEY || 'pk_live_Y2xlcmsudDMuY29kZXMk' }}
+      T3CODE_CLERK_JWT_TEMPLATE: ${{ vars.T3CODE_CLERK_JWT_TEMPLATE || 't3-relay' }}
+      T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: ${{ vars.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID || 'hzxSgY2cH10sDU2r' }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -197,6 +202,16 @@ jobs:
           grep -qE "^provider:\s*github$" "$update_yml"
           grep -qE "^owner:\s*${expected_owner}$" "$update_yml"
           grep -qE "^repo:\s*${expected_repo}$" "$update_yml"
+
+          asar_file="$app/Contents/Resources/app.asar"
+          if [[ -n "${T3CODE_RELAY_URL:-}" ]] && ! grep -aFq "$T3CODE_RELAY_URL" "$asar_file"; then
+            echo "::error::Expected T3CODE_RELAY_URL ($T3CODE_RELAY_URL) to be baked into $asar_file."
+            exit 1
+          fi
+          if [[ -n "${T3CODE_CLERK_PUBLISHABLE_KEY:-}" ]] && ! grep -aFq "$T3CODE_CLERK_PUBLISHABLE_KEY" "$asar_file"; then
+            echo "::error::Expected T3CODE_CLERK_PUBLISHABLE_KEY to be baked into $asar_file."
+            exit 1
+          fi
 
           if [[ "$SKIP_LAUNCH_CHECK" != "true" ]]; then
             executable="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")"

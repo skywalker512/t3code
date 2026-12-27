@@ -11,6 +11,7 @@ This fork of [pingdotgg/t3code](https://github.com/pingdotgg/t3code) provides a 
 2. **Self-controlled desktop updates**:
    - Keeps the standard app identity (`com.t3tools.t3code`, `~/.t3`, `~/Library/Application Support/t3code-v2`) so it replaces the official app in place without losing existing threads or settings.
    - Builds with `T3CODE_DESKTOP_UPDATE_REPOSITORY` set to this fork so `app-update.yml`, release notes links, and startup recovery all point exclusively to this repository's Releases—upstream releases will not overwrite it.
+   - Includes the public T3 Connect client config (`relay.t3.codes` / Clerk publishable key) so T3 Connect remote access, Tailscale Serve, and SSH environments keep working out of the box (overridable via env/vars).
 3. **Standalone Fork Release Workflow**:
    - `.github/workflows/fork-release-desktop.yml` builds and publishes macOS `arm64` artifacts (`.dmg`, `.zip`, `.blockmap`, `latest-mac.yml`, `SHA256SUMS`) on standard GitHub `macos-15` runners without requiring upstream Blacksmith runners.
 
