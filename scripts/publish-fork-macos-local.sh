@@ -90,6 +90,11 @@ export PATH="$(dirname "$NODE_BIN"):$REPO_ROOT/node_modules/.bin:$PATH"
 export npm_config_registry="${npm_config_registry:-https://registry.npmjs.org/}"
 export T3CODE_DESKTOP_UPDATE_REPOSITORY="$REPO"
 export T3CODE_TELEMETRY_CHANNEL="dev"
+# Public client-side T3 Connect config (same public values shipped in official builds; overridable via env).
+export T3CODE_RELAY_URL="${T3CODE_RELAY_URL:-https://relay.t3.codes}"
+export T3CODE_CLERK_PUBLISHABLE_KEY="${T3CODE_CLERK_PUBLISHABLE_KEY:-pk_live_Y2xlcmsudDMuY29kZXMk}"
+export T3CODE_CLERK_JWT_TEMPLATE="${T3CODE_CLERK_JWT_TEMPLATE:-t3-relay}"
+export T3CODE_CLERK_CLI_OAUTH_CLIENT_ID="${T3CODE_CLERK_CLI_OAUTH_CLIENT_ID:-hzxSgY2cH10sDU2r}"
 
 if [[ -z "$VERSION" ]]; then
   base_version="$(jq -r '.version' apps/desktop/package.json)"
@@ -163,6 +168,17 @@ EXPECTED_REPO="${REPO#*/}"
 grep -qE "^provider:\s*github$" "$UPDATE_YML"
 grep -qE "^owner:\s*${EXPECTED_OWNER}$" "$UPDATE_YML"
 grep -qE "^repo:\s*${EXPECTED_REPO}$" "$UPDATE_YML"
+
+echo "==> Verifying T3 Connect config inside packaged app.asar"
+ASAR_FILE="$APP_BUNDLE/Contents/Resources/app.asar"
+if [[ -n "${T3CODE_RELAY_URL:-}" ]] && ! grep -aFq "$T3CODE_RELAY_URL" "$ASAR_FILE"; then
+  echo "Expected T3CODE_RELAY_URL ($T3CODE_RELAY_URL) to be baked into $ASAR_FILE." >&2
+  exit 1
+fi
+if [[ -n "${T3CODE_CLERK_PUBLISHABLE_KEY:-}" ]] && ! grep -aFq "$T3CODE_CLERK_PUBLISHABLE_KEY" "$ASAR_FILE"; then
+  echo "Expected T3CODE_CLERK_PUBLISHABLE_KEY to be baked into $ASAR_FILE." >&2
+  exit 1
+fi
 
 if [[ "$SKIP_SMOKE" != "true" ]]; then
   echo "==> Running desktop launch smoke check"
