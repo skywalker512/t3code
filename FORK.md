@@ -27,6 +27,19 @@ This fork of [pingdotgg/t3code](https://github.com/pingdotgg/t3code) provides a 
 
 ## Cutting a New Release
 
+### Fast Local Publish on Apple Silicon Mac (Recommended)
+
+GitHub's free `macos-15` runner pool can queue during peak hours. Build, smoke-test, and publish directly from an Apple Silicon Mac:
+
+```bash
+scripts/publish-fork-macos-local.sh
+# Or specify an explicit semver version / dry-run:
+scripts/publish-fork-macos-local.sh --version 0.1.20
+scripts/publish-fork-macos-local.sh --dry-run
+```
+
+### GitHub Actions Release (Backup)
+
 Trigger the GitHub Actions workflow manually:
 
 ```bash
