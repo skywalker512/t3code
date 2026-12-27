@@ -2,7 +2,11 @@ import { loadProviderModule } from "@t3tools/provider-core/server/lazyAdapter";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import type { ModelCapabilities, ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import type { ServerProviderAuth, ServerProviderModel } from "@t3tools/contracts/server";
+import type {
+  ServerProviderAuth,
+  ServerProviderModel,
+  ServerProviderSkill,
+} from "@t3tools/contracts/server";
 import type { KiroSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
@@ -15,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { type KiroLiveCatalog, type KiroModelEffort, mergeKiroSkillLists } from "./catalog.ts";
 import { KIRO_AGENT_CONFIG_ID, KIRO_SUPPORTED_RUNTIME_MODES } from "./constants.ts";
 import {
   AUTH_PROBE_TIMEOUT_MS,
@@ -159,28 +164,34 @@ export function kiroAuthFromWhoami(
 const CLAUDE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const CLAUDE_4_6_EFFORT_LEVELS = ["low", "medium", "high", "max"];
 const GPT_5_6_EFFORT_LEVELS = ["none", ...CLAUDE_EFFORT_LEVELS];
+const GROK_4_7_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
 const KIMI_K3_EFFORT_LEVELS = ["low", "high", "max"];
 
 /**
- * Reasoning levels per Kiro model id and its default level, copied from what
- * Kiro 2.32.0 advertises, since `--list-models` names none. Unlisted models take
- * no effort; the adapter sends only a level the live session offers.
+ * Reasoning levels per Kiro model id and its default level, since
+ * `--list-models` names none. Only the seed until a session advertises a
+ * model's `_meta.kiro`; see catalog.ts.
  */
 const KIRO_MODEL_EFFORT: Readonly<
   Record<string, { readonly levels: ReadonlyArray<string>; readonly defaultLevel: string }>
 > = {
+  "amazon-ergo": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "medium" },
+  "claude-fable-5.2": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "high" },
   "claude-fable-5.1": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "high" },
+  "claude-haiku-5.5": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "medium" },
   "claude-opus-5.5": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "medium" },
   "claude-opus-5": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "high" },
   "claude-opus-4.8": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "high" },
   "claude-opus-4.7": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "xhigh" },
   "claude-opus-4.6": { levels: CLAUDE_4_6_EFFORT_LEVELS, defaultLevel: "high" },
+  "claude-sonnet-5.6": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "medium" },
   "claude-sonnet-5.5": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "high" },
   "claude-sonnet-5": { levels: CLAUDE_EFFORT_LEVELS, defaultLevel: "high" },
   "claude-sonnet-4.6": { levels: CLAUDE_4_6_EFFORT_LEVELS, defaultLevel: "high" },
   "gpt-5.6-sol": { levels: GPT_5_6_EFFORT_LEVELS, defaultLevel: "high" },
   "gpt-5.6-terra": { levels: GPT_5_6_EFFORT_LEVELS, defaultLevel: "high" },
   "gpt-5.6-luna": { levels: GPT_5_6_EFFORT_LEVELS, defaultLevel: "high" },
+  "grok-4.7": { levels: GROK_4_7_EFFORT_LEVELS, defaultLevel: "high" },
   "kimi-k3": { levels: KIMI_K3_EFFORT_LEVELS, defaultLevel: "max" },
 };
 const KIRO_EFFORT_LABELS: Readonly<Record<string, string>> = {
@@ -192,22 +203,54 @@ const KIRO_EFFORT_LABELS: Readonly<Record<string, string>> = {
   max: "Max",
 };
 
+function kiroEffortDescriptor(effort: KiroModelEffort): ProviderOptionDescriptor {
+  return buildSelectOptionDescriptor({
+    id: "reasoningEffort",
+    label: "Reasoning",
+    options: effort.levels.map((level) => ({
+      value: level,
+      label: KIRO_EFFORT_LABELS[level] ?? level,
+      isDefault: level === effort.defaultLevel,
+    })),
+  });
+}
+
 function kiroModelCapabilities(modelId: string): ModelCapabilities {
   const effort = KIRO_MODEL_EFFORT[modelId];
   if (effort === undefined) return EMPTY_CAPABILITIES;
-  return createModelCapabilities({
-    optionDescriptors: [
-      buildSelectOptionDescriptor({
-        id: "reasoningEffort",
-        label: "Reasoning",
-        options: effort.levels.map((level) => ({
-          value: level,
-          label: KIRO_EFFORT_LABELS[level] ?? level,
-          isDefault: level === effort.defaultLevel,
-        })),
-      }),
-    ],
-  });
+  return createModelCapabilities({ optionDescriptors: [kiroEffortDescriptor(effort)] });
+}
+
+/**
+ * Lays what running sessions advertised over a status check's snapshot: the
+ * reasoning levels of each model, the commands, and the skills beside the ones
+ * found on disk. The "default" entry gets no levels; see kiroModelsFromList.
+ */
+export function withKiroCatalog<
+  Snapshot extends Pick<ServerProviderDraft, "models" | "skills" | "slashCommands">,
+>(
+  draft: Snapshot,
+  live: KiroLiveCatalog,
+  diskSkills: ReadonlyArray<ServerProviderSkill>,
+): Snapshot {
+  return {
+    ...draft,
+    skills: mergeKiroSkillLists(diskSkills, live.skills),
+    slashCommands: [COMPACT_SLASH_COMMAND, ...live.slashCommands],
+    models: draft.models.map((model) => {
+      const effort = live.effort[model.slug];
+      if (effort === undefined || model.slug === KIRO_DEFAULT_MODEL_SLUG) return model;
+      const others = (model.capabilities?.optionDescriptors ?? []).filter(
+        (descriptor) => descriptor.id !== "reasoningEffort",
+      );
+      return {
+        ...model,
+        capabilities: createModelCapabilities({
+          optionDescriptors: effort === null ? others : [kiroEffortDescriptor(effort), ...others],
+        }),
+      };
+    }),
+  };
 }
 
 const KiroModelList = Schema.fromJsonString(

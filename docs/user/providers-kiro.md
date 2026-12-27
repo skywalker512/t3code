@@ -12,8 +12,12 @@ Run the [Kiro CLI](https://kiro.dev/docs/cli/) (V3 engine) in T3 Code with your 
 
 ## Models and custom agents
 
-- **Models**: Listed from your signed-in Kiro account (defaults to `auto` unless your account/org sets another). Supported models expose a **Reasoning** effort selector.
+- **Models**: Listed from your signed-in Kiro account (defaults to `auto` unless your account/org sets another). Supported models expose a **Reasoning** effort selector; its levels update from Kiro once a session has run.
 - **Custom agents**: Pick built-in agents (e.g. Spec, Plan) or user agents from `~/.kiro/agents` in the **Agent** selector next to the model (refresh provider after adding/removing agents). Project `.kiro/agents` are not listed yet. The thread's model takes precedence over an agent's `model` field.
+
+## Skills
+
+Kiro skills appear in the `/` and `$` menus, loaded from `~/.kiro/skills`, `.kiro/skills` in the thread's folder, and your Kiro account's cloud skills as Kiro last synced them to this machine. Once a Kiro session has run, skills and commands Kiro itself reports are listed too. Kiro runs a skill only when it starts the message, so put the skill first.
 
 ## Permission modes
 

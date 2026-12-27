@@ -48,6 +48,13 @@ import {
   kiroPermissionDisposition,
   makeKiroAcpRuntime,
 } from "./acpSupport.ts";
+import {
+  type KiroCatalog,
+  kiroSkillCommandText,
+  makeKiroCatalog,
+  recordKiroCommands,
+  recordKiroModelEffort,
+} from "./catalog.ts";
 
 export const KIRO_PROVIDER = ProviderDriverKind.make("kiro");
 /** T3's slug for "Kiro default", and Kiro's documented default model id. */
@@ -172,6 +179,10 @@ export interface KiroAdapterOptions {
    * default). Absent, it is `auto`.
    */
   readonly defaultModel?: Effect.Effect<string>;
+  /** Where the adapter records what Kiro sessions advertise; the driver publishes it. */
+  readonly catalog?: KiroCatalog;
+  /** The skills on disk for a thread's folder, known before Kiro advertises them. */
+  readonly diskSkills?: (cwd: string | undefined) => Effect.Effect<ReadonlyArray<{ name: string }>>;
   /** Replaces the `kiro-cli` launch (replay tests). Kiro's session setup still applies. */
   readonly makeRuntime?: (
     input: AcpAdapterRuntimeInput,
@@ -521,7 +532,10 @@ function kiroPromptFailure(cause: unknown) {
   });
 }
 
-function makeKiroAcpAdapterFlavor(options: KiroAdapterOptions): AcpAdapterFlavor {
+function makeKiroAcpAdapterFlavor(
+  options: KiroAdapterOptions,
+  catalog: KiroCatalog,
+): AcpAdapterFlavor {
   const makeRuntime =
     options.makeRuntime ??
     ((input: AcpAdapterRuntimeInput) => {
@@ -548,6 +562,14 @@ function makeKiroAcpAdapterFlavor(options: KiroAdapterOptions): AcpAdapterFlavor
     normalizeSessionUpdate: (notification) =>
       stripSteeringNote(normalizeKiroSessionUpdate(notification)),
     extractSubagentUpdate: extractKiroSubagentUpdate,
+    onAvailableCommandsUpdate: (commands) => recordKiroCommands(catalog, commands),
+    onSessionConfigurationUpdate: (configOptions) => recordKiroModelEffort(catalog, configOptions),
+    rewriteUserText: (text, turnInput) =>
+      kiroSkillCommandText({
+        catalog,
+        text,
+        diskSkills: options.diskSkills?.(turnInput.runtimePolicy.cwd ?? undefined),
+      }),
     // See applyKiroModelSelection: `model` arrives after session/new.
     modelOptionArrivesLate: true,
     applyModelSelection: applyKiroModelSelection(
@@ -581,7 +603,7 @@ export const makeKiroAdapter = Effect.fn("makeKiroAdapter")(function* (
 ) {
   return yield* makeAcpAdapter({
     instanceId: options.instanceId,
-    flavor: makeKiroAcpAdapterFlavor(options),
+    flavor: makeKiroAcpAdapterFlavor(options, options.catalog ?? (yield* makeKiroCatalog())),
     selfInvocation: options.selfInvocation,
     environment: options.environment,
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
@@ -602,6 +624,8 @@ export type KiroAdapterDriverEnv =
 /** `defaultModel` reads Kiro's id for "Kiro default" from the provider snapshot. */
 export const makeKiroAdapterDriver = (
   defaultModel: Effect.Effect<string>,
+  catalog: KiroCatalog,
+  diskSkills: NonNullable<KiroAdapterOptions["diskSkills"]>,
 ): ProviderAdapterDriver<KiroSettings, KiroAdapterDriverEnv> => ({
   create: Effect.fn("KiroAdapterDriver.create")(
     function* (input: ProviderAdapterDriverCreateInput<KiroSettings>) {
@@ -615,6 +639,8 @@ export const makeKiroAdapterDriver = (
         environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
         selfInvocation,
         defaultModel,
+        catalog,
+        diskSkills,
         nativeLogging: (threadId) =>
           makeNativeLogger({
             nativeEventLogger: providerEventLoggers.native,

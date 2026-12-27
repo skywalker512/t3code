@@ -2,8 +2,14 @@ import { TextGenerationError } from "@t3tools/contracts/git";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { KiroSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -27,12 +33,15 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 import { makeLazyProviderAdapter } from "@t3tools/provider-core/server/lazyAdapter";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import type { KiroAdapterDriverEnv } from "./adapter.ts";
+import { makeKiroCatalog } from "./catalog.ts";
 import { KiroProviderCapabilities } from "./constants.ts";
 import {
   buildInitialKiroProviderSnapshot,
   checkKiroProviderStatus,
   kiroDefaultModelId,
+  withKiroCatalog,
 } from "./status.ts";
+import { discoverKiroSkills } from "./skills.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("kiro");
 const decodeKiroSettings = Schema.decodeSync(KiroSettings);
@@ -83,6 +92,8 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const processEnv = yield* mergeProviderInstanceEnvironment(
       environment,
       yield* HostProcess.Environment,
@@ -104,6 +115,23 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
     } satisfies KiroSettings;
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+    const catalog = yield* makeKiroCatalog();
+    const diskSkills = (cwd: string | undefined) =>
+      discoverKiroSkills({ cwd, environment: processEnv }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+    const applyCatalog = <
+      Snapshot extends Parameters<typeof withKiroCatalog>[0] & { readonly enabled: boolean },
+    >(
+      current: Snapshot,
+      cwd?: string,
+    ) =>
+      current.enabled
+        ? Effect.zipWith(SubscriptionRef.get(catalog), diskSkills(cwd), (live, skills) =>
+            withKiroCatalog(current, live, skills),
+          )
+        : Effect.succeed(current);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
       getSettings: snapshotSettings.getSettings,
@@ -113,8 +141,18 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         buildInitialKiroProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider: checkKiroProviderStatus(effectiveConfig, processEnv).pipe(
         Effect.map(stampIdentity),
+        Effect.flatMap((checked) => applyCatalog(checked)),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       ),
+      enrichSnapshot: ({ getSnapshot, publishSnapshot }) =>
+        SubscriptionRef.changes(catalog).pipe(
+          Stream.runForEach(() =>
+            getSnapshot.pipe(
+              Effect.flatMap((current) => applyCatalog(current)),
+              Effect.flatMap(publishSnapshot),
+            ),
+          ),
+        ),
     }).pipe(
       Effect.mapError(
         (cause) =>
@@ -138,6 +176,8 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       create: ({ makeKiroAdapterDriver }) =>
         makeKiroAdapterDriver(
           snapshot.getSnapshot.pipe(Effect.map((current) => kiroDefaultModelId(current.models))),
+          catalog,
+          diskSkills,
         ).create({
           instanceId,
           displayName,
@@ -148,6 +188,18 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         }),
     });
 
+    // Folder snapshots hide the machine one, so they rescan when sessions advertise more.
+    const scannedCwds = new Set<string>();
+    const closed = yield* Deferred.make<void>();
+    yield* Effect.addFinalizer(() => Deferred.succeed(closed, undefined));
+    const workspaceRescans = SubscriptionRef.changes(catalog).pipe(
+      Stream.map(({ skills, slashCommands }) => ({ skills, slashCommands })),
+      Stream.changesWith((previous, next) => Equal.equals(previous, next)),
+      Stream.drop(1),
+      Stream.flatMap(() => Stream.fromIterable([...scannedCwds])),
+      Stream.interruptWhen(Deferred.await(closed)),
+    );
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -156,6 +208,12 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       accentColor,
       enabled,
       snapshot,
+      snapshotForCwd: (cwd) =>
+        snapshot.getSnapshot.pipe(
+          Effect.tap(() => Effect.sync(() => scannedCwds.add(cwd))),
+          Effect.flatMap((current) => applyCatalog(current, cwd)),
+        ),
+      workspaceRescans,
       orchestrationAdapter,
       textGeneration: unsupportedTextGeneration,
     } satisfies ProviderInstance;
