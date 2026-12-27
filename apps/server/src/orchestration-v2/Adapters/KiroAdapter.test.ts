@@ -278,6 +278,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
   readonly runtimeMode?: RuntimeMode;
   /** Holds the script's inbound frames at labels the test releases. */
   readonly replayGate?: ProviderReplayGate;
+  readonly onConfigOptionsObserved?: Effect.Effect<void>;
   readonly testHooks?: Parameters<typeof makeKiroAdapter>[0]["testHooks"];
   /** Wraps the runtime's `session/cancel` send. */
   readonly wrapCancel?: (
@@ -324,6 +325,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
   const scriptPath = yield* path.fromFileUrl(
     new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
   );
+  const { onConfigOptionsObserved } = input;
   const adapter = yield* makeKiroAdapter({
     instanceId,
     settings: ENABLED_KIRO_SETTINGS,
@@ -338,11 +340,17 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
         fileSystem,
         ...(input.replayGate === undefined ? {} : { replayGate: input.replayGate }),
       })(runtimeInput).pipe(
-        Effect.map((runtime) =>
-          input.wrapCancel === undefined
-            ? runtime
-            : { ...runtime, cancel: input.wrapCancel(runtime.cancel) },
-        ),
+        Effect.map((runtime) => ({
+          ...runtime,
+          ...(input.wrapCancel === undefined ? {} : { cancel: input.wrapCancel(runtime.cancel) }),
+          ...(onConfigOptionsObserved === undefined
+            ? {}
+            : {
+                configOptionChanges: runtime.configOptionChanges.pipe(
+                  Stream.tap(() => onConfigOptionsObserved),
+                ),
+              }),
+        })),
       ),
     ...(input.testHooks === undefined ? {} : { testHooks: input.testHooks }),
   });
@@ -635,7 +643,11 @@ describe("KiroAdapter", () => {
         // Written before Kiro advertised anything: the result carries neither
         // the model nor its effort, and an effort write now would be ignored.
         setConfig("model", "claude-opus-5.5"),
-        configResult([modeOption, autopilotOption("on")]),
+        configResult([
+          modeOption,
+          { ...kiroModelOption("claude-opus-5.5"), options: [option("claude-opus-5.5")] },
+          autopilotOption("on"),
+        ]),
         update({
           sessionUpdate: "config_option_update",
           configOptions: [
@@ -672,6 +684,57 @@ describe("KiroAdapter", () => {
         }),
     }).pipe(Effect.provide(testLayer)),
   );
+
+  // Kiro 3.14 reports the current model alone, without `_meta.kiro`, until later.
+  it.effect("waits for the effort of a model the session already runs", () => {
+    const fullConfigLabel = "full-model-config";
+    const replayGate = makeProviderReplayGate([fullConfigLabel]);
+    const provisional = {
+      ...kiroModelOption("claude-opus-5.5"),
+      options: [option("claude-opus-5.5")],
+    };
+    const full = (effort: string, autopilot: "on" | "off") => [
+      modeOption,
+      kiroModelOption("claude-opus-5.5"),
+      effortOption(effort, CLAUDE_EFFORT_LEVELS),
+      autopilotOption(autopilot),
+    ];
+    return runKiroScript({
+      scenario: "effort-on-current-model",
+      replayGate,
+      // Deliver the full list only after the adapter has read the provisional one.
+      onConfigOptionsObserved: Effect.sync(() => {
+        replayGate.release(fullConfigLabel);
+      }),
+      frames: [
+        outbound("initialize"),
+        answer("initialize", KIRO_V3_INITIALIZE),
+        outbound("session/new", { cwd: "<workspace>", mcpServers: "<any>" }),
+        answer("session/new", sessionSetup([modeOption, provisional, autopilotOption("on")])),
+        {
+          ...update({
+            sessionUpdate: "config_option_update",
+            configOptions: full("medium", "on"),
+          }),
+          label: fullConfigLabel,
+        },
+        setConfig("effortLevel", "high"),
+        configResult(full("high", "on")),
+        setConfig("autopilot", "off"),
+        configResult(full("high", "off")),
+        turnPrompt,
+        answer("session/prompt", { stopReason: "end_turn" }),
+        ...closeSession,
+      ],
+      model: "claude-opus-5.5",
+      options: reasoning("high"),
+      drive: ({ events, startTurn }) =>
+        Effect.gen(function* () {
+          yield* startTurn;
+          assert.equal(terminalStatus(yield* collectTurn(events)), "completed");
+        }),
+    }).pipe(Effect.provide(testLayer));
+  });
 
   it.effect("answers a stale 'this session' approval with Kiro's allow_once", () =>
     runKiroScript({

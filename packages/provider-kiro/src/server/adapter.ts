@@ -25,6 +25,7 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
+import { flattenSelectChoices } from "@t3tools/provider-acp/server/sessionConfig";
 import {
   ProviderAdapterDriverCreateError,
   type ProviderAdapterDriver,
@@ -224,6 +225,21 @@ const applyKiroModel = Effect.fn("KiroAdapter.applyKiroModel")(function* (
 const KIRO_MODEL_ADVERT_BOUND = "2 seconds";
 
 /**
+ * Kiro 3.x may first report only the current model, without `_meta.kiro`, and
+ * advertise the full list and `effortLevel` in a later update.
+ */
+function isProvisionalModelOption(
+  option: Extract<EffectAcpSchema.SessionConfigOption, { readonly type: "select" }>,
+) {
+  const [choice, ...others] = flattenSelectChoices(option.options);
+  return (
+    others.length === 0 &&
+    choice?.value === option.currentValue &&
+    choice?._meta?.kiro === undefined
+  );
+}
+
+/**
  * Writes the thread's effort to Kiro's `effortLevel` once Kiro advertises the
  * written model, since Kiro ignores the option before then and resets it on a
  * model change. Levels the model doesn't offer are not sent. A rejected write
@@ -239,9 +255,13 @@ const applyKiroEffort = Effect.fn("KiroAdapter.applyKiroEffort")(function* (
   const advertised = yield* runtime.configOptionChanges.pipe(
     Stream.filter((configOptions) => {
       const modelOption = findKiroModelOption(configOptions);
+      if (appliedModel === undefined) return true;
+      if (modelOption?.type !== "select" || modelOption.currentValue !== appliedModel) {
+        return false;
+      }
       return (
-        appliedModel === undefined ||
-        (modelOption?.type === "select" && modelOption.currentValue === appliedModel)
+        configOptions.some((option) => option.id === KIRO_EFFORT_CONFIG_ID) ||
+        !isProvisionalModelOption(modelOption)
       );
     }),
     Stream.runHead,
