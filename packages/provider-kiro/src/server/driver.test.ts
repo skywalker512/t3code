@@ -8,17 +8,18 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import { KiroSettings } from "../settings.ts";
 import { kiroApprovalPresentation } from "./acpSupport.ts";
+import { discoverKiroProjectAgents } from "./agents.ts";
 import { discoverKiroSkills } from "./skills.ts";
-import { buildInitialKiroProviderSnapshot, kiroAuthFromWhoami } from "./status.ts";
+import { buildInitialKiroProviderSnapshot, kiroAuthFromWhoami, withKiroCatalog } from "./status.ts";
 
 const decodeKiroSettings = Schema.decodeEffect(KiroSettings);
 
 describe("KiroDriver", () => {
-  it.effect("reports that Kiro cannot generate application text", () =>
+  it.effect("reports that Kiro supports application text generation", () =>
     Effect.gen(function* () {
       const settings = yield* decodeKiroSettings({ enabled: true });
       const snapshot = yield* buildInitialKiroProviderSnapshot(settings);
-      assert.strictEqual(snapshot.supportsTextGeneration, false);
+      assert.strictEqual(snapshot.supportsTextGeneration, true);
     }),
   );
 
@@ -293,4 +294,70 @@ describe("KiroDriver", () => {
       );
     },
   );
+
+  it.effect("discovers project .kiro/agents/*.json and merges them into model descriptors", () => {
+    const files = new Map<string, string>([
+      [
+        "/project/.kiro/agents/reviewer.json",
+        JSON.stringify({ name: "reviewer", description: "Code reviewer agent" }),
+      ],
+      ["/project/.kiro/agents/invalid.json", "{not-json"],
+      ["/project/.kiro/agents/notes.txt", "ignored"],
+    ]);
+    const dirs = new Map<string, ReadonlyArray<string>>([
+      ["/project/.kiro/agents", ["reviewer.json", "invalid.json", "notes.txt"]],
+    ]);
+    const notFound = (path: string) =>
+      PlatformError.systemError({
+        _tag: "NotFound",
+        module: "FileSystem",
+        method: "read",
+        pathOrDescriptor: path,
+      });
+    const testFs = Layer.mergeAll(
+      Path.layer,
+      FileSystem.layerNoop({
+        readDirectory: (dir) => {
+          const entries = dirs.get(dir);
+          return entries === undefined ? Effect.fail(notFound(dir)) : Effect.succeed([...entries]);
+        },
+        readFileString: (file) => {
+          const text = files.get(file);
+          return text === undefined ? Effect.fail(notFound(file)) : Effect.succeed(text);
+        },
+      }),
+    );
+    return Effect.gen(function* () {
+      const agents = yield* discoverKiroProjectAgents({ cwd: "/project" });
+      assert.deepEqual(agents, [
+        { id: "reviewer", label: "reviewer", description: "Code reviewer agent" },
+      ]);
+      const draft: Parameters<typeof withKiroCatalog>[0] = {
+        skills: [],
+        slashCommands: [],
+        models: [
+          {
+            slug: "claude-sonnet-5.6",
+            name: "Claude Sonnet 5.6",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      };
+      const published = withKiroCatalog(
+        draft,
+        { skills: [], slashCommands: [], effort: {} },
+        [],
+        agents,
+      );
+      const agentPicker = published.models[0]?.capabilities?.optionDescriptors?.find(
+        (descriptor) => descriptor.id === "mode",
+      );
+      assert.equal(agentPicker?.type, "select");
+      assert.deepEqual(
+        agentPicker?.type === "select" ? agentPicker.options.map((option) => option.id) : [],
+        ["vibe", "reviewer"],
+      );
+    }).pipe(Effect.provide(testFs));
+  });
 });

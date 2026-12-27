@@ -1,4 +1,4 @@
-import { TextGenerationError } from "@t3tools/contracts/git";
+import { AcpRegistryOperationError } from "@t3tools/contracts/acpRegistry";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { KiroSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -29,12 +29,16 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
-import { makeLazyProviderAdapter } from "@t3tools/provider-core/server/lazyAdapter";
+import {
+  makeLazyProviderAdapter,
+  makeLazyProviderTextGeneration,
+} from "@t3tools/provider-core/server/lazyAdapter";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import type { KiroAdapterDriverEnv } from "./adapter.ts";
+import { discoverKiroProjectAgents } from "./agents.ts";
 import { makeKiroCatalog } from "./catalog.ts";
 import { KiroProviderCapabilities } from "./constants.ts";
+import { deleteKiroSession, listKiroSessions } from "./sessions.ts";
 import {
   buildInitialKiroProviderSnapshot,
   checkKiroProviderStatus,
@@ -51,24 +55,6 @@ const MAINTENANCE = makeManualOnlyProviderMaintenanceCapabilities({
   provider: DRIVER_KIND,
   packageName: null,
 });
-
-const unsupportedTextGeneration: ProviderTextGeneration = (() => {
-  const unsupported = (operation: string) =>
-    Effect.fail(
-      new TextGenerationError({
-        operation,
-        detail: "Kiro does not provide application text generation.",
-      }),
-    );
-  return {
-    generateCommitMessage: () => unsupported("generateCommitMessage"),
-    generatePrContent: () => unsupported("generatePrContent"),
-    generateBranchName: () => unsupported("generateBranchName"),
-    generateThreadTitle: () => unsupported("generateThreadTitle"),
-    generateReviewGuide: () => unsupported("generateReviewGuide"),
-    generateTranscriptionPostProcessing: () => unsupported("generateTranscriptionPostProcessing"),
-  };
-})();
 
 export type KiroDriverEnv =
   | KiroAdapterDriverEnv
@@ -122,6 +108,11 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       );
+    const projectAgents = (cwd: string | undefined) =>
+      discoverKiroProjectAgents({ cwd }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
     const applyCatalog = <
       Snapshot extends Parameters<typeof withKiroCatalog>[0] & { readonly enabled: boolean },
     >(
@@ -129,8 +120,8 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       cwd?: string,
     ) =>
       current.enabled
-        ? Effect.zipWith(SubscriptionRef.get(catalog), diskSkills(cwd), (live, skills) =>
-            withKiroCatalog(current, live, skills),
+        ? Effect.all([SubscriptionRef.get(catalog), diskSkills(cwd), projectAgents(cwd)]).pipe(
+            Effect.map(([live, skills, agents]) => withKiroCatalog(current, live, skills, agents)),
           )
         : Effect.succeed(current);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
@@ -167,6 +158,10 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       ),
     );
 
+    const defaultModel = snapshot.getSnapshot.pipe(
+      Effect.map((current) => kiroDefaultModelId(current.models)),
+    );
+
     // "Kiro default" selects the default the snapshot read from Kiro's model list.
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
@@ -175,12 +170,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       planSelectionTransition: (transition) => Effect.succeed(acpSelectionTransition(transition)),
       loadModule: () => import("./adapter.ts"),
       create: ({ makeKiroAdapterDriver }) =>
-        makeKiroAdapterDriver(
-          snapshot.getSnapshot.pipe(Effect.map((current) => kiroDefaultModelId(current.models))),
-          catalog,
-          diskSkills,
-          contextWindows,
-        ).create({
+        makeKiroAdapterDriver(defaultModel, catalog, diskSkills, contextWindows).create({
           instanceId,
           displayName,
           accentColor,
@@ -189,6 +179,27 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
           config: effectiveConfig,
         }),
     });
+
+    const textGeneration = yield* makeLazyProviderTextGeneration({
+      driver: DRIVER_KIND,
+      load: Effect.promise(() => import("./textGeneration.ts")).pipe(
+        Effect.flatMap(({ makeKiroTextGeneration }) =>
+          makeKiroTextGeneration({
+            settings: effectiveConfig,
+            environment: processEnv,
+            defaultModel,
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+          ),
+        ),
+      ),
+    });
+
+    const unsupportedSessionOp = (
+      reason: "logout_unsupported" | "providers_unsupported",
+      message: string,
+    ) => Effect.fail(new AcpRegistryOperationError({ reason, message }));
 
     // Folder snapshots hide the machine one, so they rescan when sessions advertise more.
     const scannedCwds = new Set<string>();
@@ -217,7 +228,43 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         ),
       workspaceRescans,
       orchestrationAdapter,
-      textGeneration: unsupportedTextGeneration,
+      textGeneration,
+      acpSessionManagement: {
+        listSessions: (input) =>
+          listKiroSessions({
+            settings: effectiveConfig,
+            environment: processEnv,
+            cwd: input.cwd,
+            ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+        deleteSession: ({ cwd, sessionId }) =>
+          deleteKiroSession({
+            settings: effectiveConfig,
+            environment: processEnv,
+            cwd,
+            sessionId,
+          }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+        logout: () =>
+          unsupportedSessionOp(
+            "logout_unsupported",
+            "Sign out of Kiro CLI with `kiro-cli logout`.",
+          ),
+        listProviders: () =>
+          unsupportedSessionOp(
+            "providers_unsupported",
+            "Kiro does not expose configurable ACP providers.",
+          ),
+        setProvider: () =>
+          unsupportedSessionOp(
+            "providers_unsupported",
+            "Kiro does not expose configurable ACP providers.",
+          ),
+        disableProvider: () =>
+          unsupportedSessionOp(
+            "providers_unsupported",
+            "Kiro does not expose configurable ACP providers.",
+          ),
+      },
     } satisfies ProviderInstance;
   }),
 };
