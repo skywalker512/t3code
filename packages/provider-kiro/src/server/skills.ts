@@ -71,10 +71,10 @@ const readSkillsRoot = Effect.fn("KiroSkills.readSkillsRoot")(function* (
 });
 
 /**
- * The skills a Kiro session loads: the account's cloud skills, then
+ * The skills a Kiro session loads: the account's cloud skills, `~/.agents/skills`,
  * `~/.kiro/skills` (`KIRO_HOME` replaces `~/.kiro`), then, given a `cwd`, the
- * workspace's own `.kiro/skills` (Kiro reads no parent folder). A later skill
- * replaces a same-named earlier one in its place, as in Kiro's list.
+ * workspace's `.agents/skills` and `.kiro/skills` (Kiro reads no parent folder).
+ * A later skill replaces a same-named earlier one in its place, as in Kiro's list.
  */
 export const discoverKiroSkills = Effect.fn("discoverKiroSkills")(function* (input: {
   readonly cwd?: string | undefined;
@@ -90,11 +90,17 @@ export const discoverKiroSkills = Effect.fn("discoverKiroSkills")(function* (inp
   const folders: ReadonlyArray<readonly [string, "user" | "project"]> = [
     // Kiro's own copy of the account's cloud skills, synced when a session starts.
     [path.join(kiroHome, "cloud-cache", "resolved", "config", "user"), "user"],
+    [path.join(home, ".agents"), "user"],
     [kiroHome, "user"],
-    ...(input.cwd === undefined ? [] : [[path.join(input.cwd, ".kiro"), "project"] as const]),
+    ...(input.cwd === undefined
+      ? []
+      : ([
+          [path.join(input.cwd, ".agents"), "project"],
+          [path.join(input.cwd, ".kiro"), "project"],
+        ] as const)),
   ];
-  for (const [kiroFolder, scope] of folders) {
-    for (const skill of yield* readSkillsRoot(path.join(kiroFolder, "skills"), scope)) {
+  for (const [skillParent, scope] of folders) {
+    for (const skill of yield* readSkillsRoot(path.join(skillParent, "skills"), scope)) {
       skills.set(skill.name, skill);
     }
   }

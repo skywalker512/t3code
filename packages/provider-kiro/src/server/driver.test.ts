@@ -1,9 +1,14 @@
 import { assert, describe, it } from "@effect/vitest";
 import { parsePermissionRequest } from "@t3tools/provider-acp/server/runtimeModel";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import { KiroSettings } from "../settings.ts";
 import { kiroApprovalPresentation } from "./acpSupport.ts";
+import { discoverKiroSkills } from "./skills.ts";
 import { buildInitialKiroProviderSnapshot, kiroAuthFromWhoami } from "./status.ts";
 
 const decodeKiroSettings = Schema.decodeEffect(KiroSettings);
@@ -210,4 +215,82 @@ describe("KiroDriver", () => {
     );
     assert.isUndefined(commandSubjectPresentation);
   });
+
+  it.effect(
+    "discovers skills from ~/.agents/skills and project .agents/skills with Kiro precedence",
+    () => {
+      const files = new Map<string, string>([
+        [
+          "/home/.agents/skills/browser-skill/SKILL.md",
+          "---\nname: browser-skill\ndescription: Shared agent skill\n---\n",
+        ],
+        [
+          "/home/.agents/skills/shared-override/SKILL.md",
+          "---\nname: shared-override\ndescription: From .agents\n---\n",
+        ],
+        [
+          "/home/.kiro/skills/shared-override/SKILL.md",
+          "---\nname: shared-override\ndescription: From .kiro\n---\n",
+        ],
+        [
+          "/project/.agents/skills/repo-agent-skill/SKILL.md",
+          "---\nname: repo-agent-skill\ndescription: Project .agents\n---\n",
+        ],
+        [
+          "/project/.kiro/skills/repo-agent-skill/SKILL.md",
+          "---\nname: repo-agent-skill\ndescription: Project .kiro\n---\n",
+        ],
+      ]);
+      const dirs = new Map<string, ReadonlyArray<string>>([
+        ["/home/.agents/skills", ["browser-skill", "shared-override"]],
+        ["/home/.kiro/skills", ["shared-override"]],
+        ["/project/.agents/skills", ["repo-agent-skill"]],
+        ["/project/.kiro/skills", ["repo-agent-skill"]],
+      ]);
+      const notFound = (path: string) =>
+        PlatformError.systemError({
+          _tag: "NotFound",
+          module: "FileSystem",
+          method: "read",
+          pathOrDescriptor: path,
+        });
+      const testFs = Layer.mergeAll(
+        Path.layer,
+        FileSystem.layerNoop({
+          readDirectory: (dir) => {
+            const entries = dirs.get(dir);
+            return entries === undefined
+              ? Effect.fail(notFound(dir))
+              : Effect.succeed([...entries]);
+          },
+          readFileString: (file) => {
+            const text = files.get(file);
+            return text === undefined ? Effect.fail(notFound(file)) : Effect.succeed(text);
+          },
+        }),
+      );
+      return discoverKiroSkills({
+        cwd: "/project",
+        environment: { HOME: "/home" },
+      }).pipe(
+        Effect.tap((skills) =>
+          Effect.sync(() => {
+            assert.deepEqual(
+              skills.map((skill) => ({
+                name: skill.name,
+                scope: skill.scope,
+                description: skill.description,
+              })),
+              [
+                { name: "browser-skill", scope: "user", description: "Shared agent skill" },
+                { name: "shared-override", scope: "user", description: "From .kiro" },
+                { name: "repo-agent-skill", scope: "project", description: "Project .kiro" },
+              ],
+            );
+          }),
+        ),
+        Effect.provide(testFs),
+      );
+    },
+  );
 });

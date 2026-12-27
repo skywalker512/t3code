@@ -187,10 +187,18 @@ const decodeKiroContextUsage = Schema.decodeUnknownOption(
  * or window is unknown (a sub-agent's, or before the model list loads) reports
  * nothing. Adapted from TinBane's pingdotgg/t3code#30566.
  */
+const MAX_CONTEXT_USAGE_SESSIONS = 256;
+
 function makeKiroContextUsage(windows: ReadonlyMap<string, number>) {
   const sessions = new Map<string, { model?: string; threshold?: number | undefined }>();
   const session = (sessionId: string) => {
-    const state = sessions.get(sessionId) ?? {};
+    let state = sessions.get(sessionId);
+    if (state !== undefined) return state;
+    if (sessions.size >= MAX_CONTEXT_USAGE_SESSIONS) {
+      const oldest = sessions.keys().next().value;
+      if (oldest !== undefined) sessions.delete(oldest);
+    }
+    state = {};
     sessions.set(sessionId, state);
     return state;
   };
