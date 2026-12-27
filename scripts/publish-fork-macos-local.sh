@@ -144,6 +144,50 @@ fi
 
 vp run dist:desktop:artifact "${build_args[@]}"
 
+LOCAL_SIGN_KC="${T3CODE_LOCAL_SIGN_KEYCHAIN:-$HOME/.t3/t3code-signing.keychain-db}"
+LOCAL_SIGN_PASS="${T3CODE_LOCAL_SIGN_PASS_FILE:-$HOME/.t3/t3code-signing.pass}"
+if [[ "$SIGNED" != "true" && -f "$LOCAL_SIGN_KC" && -f "$LOCAL_SIGN_PASS" && -x "$REPO_ROOT/scripts/sign-fork-macos-local.sh" ]]; then
+  echo "==> Re-signing packaged app with persistent local certificate ($LOCAL_SIGN_KC)"
+  ZIP_FILE="$(ls "$OUT_DIR"/*.zip | head -n 1)"
+  DMG_FILE_ORIG="$(ls "$OUT_DIR"/*.dmg | head -n 1)"
+  RESIGN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/t3-fork-resign.XXXXXXXX")"
+  ditto -xk "$ZIP_FILE" "$RESIGN_DIR"
+  RESIGN_APP="$(ls -d "$RESIGN_DIR"/*.app | head -n 1)"
+  "$REPO_ROOT/scripts/sign-fork-macos-local.sh" "$RESIGN_APP"
+
+  # Repack .zip and .dmg with the locally signed .app
+  rm -f "$ZIP_FILE" "${ZIP_FILE}.blockmap" "$DMG_FILE_ORIG" "${DMG_FILE_ORIG}.blockmap"
+  ditto -c -k --sequesterRsrc --keepParent "$RESIGN_APP" "$ZIP_FILE"
+  DMG_STAGE="$RESIGN_DIR/dmg-stage"
+  mkdir -p "$DMG_STAGE"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  mv "$RESIGN_APP" "$DMG_STAGE/"
+  hdiutil create -volname "T3 Code (Beta) ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_FILE_ORIG" >/dev/null
+  rm -rf "$RESIGN_DIR"
+
+  # Refresh sha512 and size in latest-mac.yml to match re-packed .zip / .dmg
+  if [[ -f "$OUT_DIR/latest-mac.yml" ]]; then
+    python3 - "$OUT_DIR/latest-mac.yml" "$ZIP_FILE" "$DMG_FILE_ORIG" <<'PY'
+import sys, pathlib, hashlib, base64, re
+yml_path, zip_path, dmg_path = map(pathlib.Path, sys.argv[1:4])
+text = yml_path.read_text()
+def sha512_b64(p):
+    return base64.b64encode(hashlib.sha512(p.read_bytes()).digest()).decode()
+def update_entry(txt, fname, p):
+    sha = sha512_b64(p)
+    sz = p.stat().st_size
+    pat = re.compile(rf'(- url: {re.escape(fname)}\n\s+sha512: )[^\n]+(\n\s+size: )\d+')
+    txt = pat.sub(rf'\g<1>{sha}\g<2>{sz}', txt)
+    if fname.endswith('.zip'):
+        txt = re.sub(r'(^sha512: )[^\n]+', rf'\g<1>{sha}', txt, flags=re.M)
+    return txt
+text = update_entry(text, zip_path.name, zip_path)
+text = update_entry(text, dmg_path.name, dmg_path)
+yml_path.write_text(text)
+PY
+  fi
+fi
+
 echo "==> Verifying app-update.yml inside packaged DMG"
 MOUNT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/t3-fork-dmg.XXXXXXXX")"
 cleanup_mount() {
