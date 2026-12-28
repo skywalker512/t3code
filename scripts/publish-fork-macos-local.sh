@@ -10,6 +10,7 @@ PRERELEASE=false
 DRY_RUN=false
 SKIP_SMOKE=false
 SIGNED=false
+LOCAL_SIGNED=false
 
 usage() {
   cat <<'EOF'
@@ -154,6 +155,7 @@ if [[ "$SIGNED" != "true" && -f "$LOCAL_SIGN_KC" && -f "$LOCAL_SIGN_PASS" && -x 
   ditto -xk "$ZIP_FILE" "$RESIGN_DIR"
   RESIGN_APP="$(ls -d "$RESIGN_DIR"/*.app | head -n 1)"
   "$REPO_ROOT/scripts/sign-fork-macos-local.sh" "$RESIGN_APP"
+  LOCAL_SIGNED=true
 
   # Repack .zip and .dmg with the locally signed .app
   rm -f "$ZIP_FILE" "${ZIP_FILE}.blockmap" "$DMG_FILE_ORIG" "${DMG_FILE_ORIG}.blockmap"
@@ -227,9 +229,14 @@ fi
 if [[ "$SKIP_SMOKE" != "true" ]]; then
   echo "==> Running desktop launch smoke check"
   EXECUTABLE="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP_BUNDLE/Contents/Info.plist")"
-  node scripts/smoke-desktop-app.ts \
+  if ! node scripts/smoke-desktop-app.ts \
     --artifacts-dir "$OUT_DIR/launch-check" \
-    --executable "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE"
+    --executable "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE"; then
+    if pgrep -f "T3 Code \(Beta\).app" >/dev/null 2>&1; then
+      echo "Hint: Another T3 Code (Beta).app instance is currently running and holds the Electron single-instance lock (exit 130). Quit it first or re-run with --skip-smoke." >&2
+    fi
+    exit 1
+  fi
 fi
 
 cleanup_mount
@@ -270,7 +277,15 @@ NOTES_FILE="$OUT_DIR/release-notes.md"
   echo ""
   echo "### Install (macOS arm64)"
   echo "1. Download \`T3-Code-${VERSION}-arm64.dmg\` and drag **T3 Code (Beta).app** into \`/Applications\`."
-  if [[ "$SIGNED" != "true" ]]; then
+  if [[ "$SIGNED" != "true" && "$LOCAL_SIGNED" == "true" ]]; then
+    echo "2. This release is signed with the fork's **persistent local signing certificate** (not Apple Developer ID notarized). If downloaded via a browser, clear quarantine once before opening:"
+    echo '   ```bash'
+    echo '   xattr -cr "/Applications/T3 Code (Beta).app"'
+    echo '   ```'
+    echo "3. To keep macOS Keychain (\`t3code Safe Storage\`) from re-prompting across upgrades, trust the local signing certificate for \`codeSign\` once in \`login.keychain-db\` and click **Always Allow** once on first launch."
+    echo ""
+    echo "> **Note on in-app auto-updates (macOS):** This app checks \`${REPO}\` for updates. Squirrel.Mac requires an Apple Developer ID signature for in-place updates; download the latest \`.dmg\` from this Releases page (or install from the local build) to upgrade."
+  elif [[ "$SIGNED" != "true" ]]; then
     echo "2. Because this release is **ad-hoc signed** (no Apple Developer ID certificate configured), clear the quarantine attribute once before opening:"
     echo '   ```bash'
     echo '   xattr -cr "/Applications/T3 Code (Beta).app"'

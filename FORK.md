@@ -39,6 +39,14 @@ scripts/publish-fork-macos-local.sh --version 0.1.20
 scripts/publish-fork-macos-local.sh --dry-run
 ```
 
+If `~/.t3/t3code-signing.keychain-db` and `~/.t3/t3code-signing.pass` exist, the script automatically re-signs the packaged app inside-out with `scripts/sign-fork-macos-local.sh` so its Designated Requirement stays pinned to the persistent local certificate across upgrades. On a new Mac, trust that public certificate for `codeSign` once so macOS Keychain honors **Always Allow** across versions:
+
+```bash
+security find-certificate -c "T3 Code Fork Local Signing" -p ~/.t3/t3code-signing.keychain-db > /tmp/t3-local-signing.cer
+security add-trusted-cert -r trustRoot -p codeSign -k ~/Library/Keychains/login.keychain-db /tmp/t3-local-signing.cer
+rm -f /tmp/t3-local-signing.cer
+```
+
 ### GitHub Actions Release (Backup)
 
 Trigger the GitHub Actions workflow manually:

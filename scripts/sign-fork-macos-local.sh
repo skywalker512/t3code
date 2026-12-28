@@ -58,3 +58,17 @@ sign_target "$APP_PATH"
 echo "==> Verifying signature & Designated Requirement"
 codesign --verify --deep --strict "$APP_PATH"
 codesign -dr - "$APP_PATH"
+
+if codesign --verify -R='anchor trusted' "$APP_PATH" >/dev/null 2>&1; then
+  echo "==> Trust check: PASS (certificate is trusted for Code Signing)"
+else
+  CERT_NAME="$(security find-identity -p codesigning "$KC" | awk -F'"' '/1\)/ {print $2; exit}')"
+  CERT_NAME="${CERT_NAME:-T3 Code Fork Local Signing}"
+  cat >&2 <<EOF
+WARNING: '${CERT_NAME}' is NOT trusted for Code Signing on this Mac (anchor trusted check failed).
+macOS Keychain will keep prompting on every upgrade until you trust the public certificate once:
+  security find-certificate -c "${CERT_NAME}" -p "${KC}" > /tmp/t3-local-signing.cer
+  security add-trusted-cert -r trustRoot -p codeSign -k "\$HOME/Library/Keychains/login.keychain-db" /tmp/t3-local-signing.cer
+  rm -f /tmp/t3-local-signing.cer
+EOF
+fi
